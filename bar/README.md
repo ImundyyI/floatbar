@@ -1,6 +1,6 @@
 # FloatBar
 
-A floating, KDE Plasma-style taskbar for Windows 11. Version 0.7.1, not yet tested by its author on Windows 11 (see "What was tested").
+A floating, KDE Plasma-style taskbar for Windows 11. Version 0.8, developed under Wine and only partly tested on Windows 11 (see "What was tested").
 
 ## Try it
 1. Unzip to a folder you will keep, such as `C:\Tools\FloatBar`.
@@ -26,10 +26,24 @@ Everything is in one file, `settings.ini`: right-click the bar, then **Edit sett
 - **Dock look**: `width = fit`. **Top panel**: `position = top`. **Centred running apps**: `align = center`.
 - **Monitors**: there is a bar on every monitor, and bars come and go as monitors do. `monitors = main` keeps just one.
   `show_windows = monitor` makes each bar list only the windows on its own monitor.
+- **Sections and looks**, under `[style]`: `pills = false` joins the sections into one bar. `hover_effect` is `dock`,
+  `lift`, `grow` or `none`. `accent_glow` is the light under the app you are using.
+- **Live parts**: right-click the bar, then **Show**, to switch any of them on or off.
+  - CPU, RAM and GPU rings turn amber at 60% and red at 85%. Click one for Task Manager.
+  - The network graph shows download and upload. Click it for network settings.
+  - Now playing appears while a player is open. Click the title to go to the player.
+  - The visualiser follows the sound going to your speakers. Nothing is recorded. It rests while nothing plays.
+  - Weather needs a city: right-click, then **Weather city**.
+- When there is little room, the extra parts step aside one by one so that your apps keep theirs.
 - Two samples are in `examples`.
 
-A new version adds settings to the defaults but never changes your file. To use one that your file lacks, add its line
-under the right heading. `default_settings.cpp` lists them all.
+When a new version brings a new section of settings, it is added to the end of your file. Nothing already in the file is
+changed. A new line inside an older section is not added for you: `default_settings.cpp` lists them all.
+
+## What goes over the internet
+Only the weather, and only if you set a city. The city's name goes to [Open-Meteo](https://open-meteo.com) to find where it
+is, then its position every half hour. Weather data by Open-Meteo.com, under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). `show = false` under `[weather]` stops it.
 
 ## Get the Windows taskbar back
 | Situation | What to do |
@@ -50,12 +64,14 @@ The 1% goal is a design target. It has not been measured on Windows 11. To measu
 **Measure CPU and RAM**, or run `Measure CPU and RAM.bat`. It takes a minute. It is built into FloatBar.exe, so
 PowerShell's rules about unsigned scripts do not apply.
 
+The visualiser costs the most, so also try it with music playing, with **Show > Sound visualiser** on and off.
 Do it once with the built-in icon and once with your GIF. If the GIF costs too much, lower `gif_max_fps`
 or set `gif_play = hover`. It does not count the extra work Windows' own compositor (`dwm.exe`) does to show the GIF.
 
 ## Why it should be light
 - C++ on plain Win32, one small .exe. No browser engine, .NET or background service.
-- No polling. Windows tells it when windows, focus, battery or settings change. The clock wakes it once a minute.
+- Windows tells it when windows, focus, battery, music or settings change. The clock wakes it once a minute, and the
+  usage meters every two seconds. Everything stops while the screen is off or locked, and behind full-screen apps.
 - A GIF is decoded once at button size and capped at 15 frames a second. After its first loop each frame is a memory
   copy. It stops while the screen is off or locked, in battery saver, and behind full-screen apps.
 
@@ -66,9 +82,13 @@ or set `gif_play = hover`. It does not count the extra work Windows' own composi
 The included .exe was built with MinGW-w64. The Visual Studio script has not been run.
 
 ## What was tested
+On a Windows 11 PC: the hidden tray icons popup.
+
 Under Wine on Linux: drawing and transparency, 100% and 150% scaling, GIF playback, background picture, live settings,
 pinning and unpinning from the bar and from FloatMenu, dragging to reorder, hover labels, switching and minimising windows, hiding for a full-screen window, opening and closing FloatMenu, the
 sign-in switch, the CPU and RAM check, bars on three simulated monitors, and restoring the taskbar after quit, a killed process and Ctrl+Alt+Shift+B.
+The sections, hover effects, glow, usage rings, network graph, music controls, visualiser and weather were tested there too, with
+made-up usage, music, sound and weather in place of the real ones.
 
 Only Windows 11 can confirm:
 - the real Windows taskbar stays hidden, and its space is freed and given back
@@ -76,7 +96,7 @@ Only Windows 11 can confirm:
 - plugging monitors in and out, and monitors with different scaling
 - pinning Store apps, and matching pinned apps such as Discord to their windows after an update
 - Store app icons, virtual desktops, flashing windows, battery, lock and screen-off pauses
-- the hidden tray icons popup, which Windows offers no official way to open
+- real GPU and network readings, real players and sound, and real answers from Open-Meteo
 - the quick settings and calendar buttons, the picture chooser, and dark right-click menus
 - how it behaves at sign-in and after Explorer restarts
 

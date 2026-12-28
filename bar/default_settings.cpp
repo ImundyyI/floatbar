@@ -81,6 +81,48 @@ gif_play = always
 ; Higher is smoother and uses more CPU, 1 to 30
 gif_max_fps = 15
 
+[style]
+; true = separate floating sections for apps, music, usage and clock. false = one bar
+pills = true
+; Gap between the sections
+pill_gap = 8
+; Apps under the mouse: dock (rise and grow, neighbours too), lift, grow or none
+hover_effect = dock
+; A soft light under the app you are using
+accent_glow = true
+
+[stats]
+; Each of these can be switched off with false, or by right-clicking the bar
+cpu = true
+ram = true
+gpu = true
+; Download and upload speed with a small graph
+network = true
+; How often they update, in seconds
+seconds = 2
+
+[music]
+; Title, artist and cover of what is playing. Appears only while a player is open
+now_playing = true
+album_art = true
+; Previous, play and next
+buttons = true
+; The most room the title may take
+title_width = 150
+; Bars that move with the sound. The part that uses the most CPU
+visualiser = true
+; Higher is smoother and uses more CPU, 5 to 30
+visualiser_fps = 20
+
+[weather]
+show = true
+; Your city, such as Paris or Paris, Texas. It is sent to open-meteo.com to get the weather, and nowhere else
+city =
+; celsius or fahrenheit
+units = celsius
+; How often it updates, in minutes, 15 or more
+minutes = 30
+
 [menu]
 ; Used by FloatMenu.exe.
 ; Opens the menu. Examples: Alt+F1, Ctrl+Space, Win+F2, none

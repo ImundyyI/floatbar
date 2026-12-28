@@ -1,8 +1,8 @@
 1 ICON "FloatBar.ico"
 1 24 "FloatBar.manifest"
 1 VERSIONINFO
-FILEVERSION 0,7,1,0
-PRODUCTVERSION 0,7,1,0
+FILEVERSION 0,8,0,0
+PRODUCTVERSION 0,8,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -10,11 +10,23 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "FloatBar"
       VALUE "ProductName", "FloatBar"
-      VALUE "FileVersion", "0.7.1"
+      VALUE "FileVersion", "0.8"
     END
   END
   BLOCK "VarFileInfo"
   BEGIN
     VALUE "Translation", 0x409, 1200
   END
+END
+
+200 DIALOGEX 0, 0, 220, 78
+STYLE 0x90C808C0
+EXSTYLE 0x00000008
+CAPTION "Weather city"
+FONT 9, "Segoe UI"
+BEGIN
+  CONTROL "Your city. Add a country or region if there are several, such as Paris, Texas.", -1, "Static", 0x50000000, 10, 8, 200, 18
+  CONTROL "", 100, "Edit", 0x50810080, 10, 30, 200, 14
+  CONTROL "OK", 1, "Button", 0x50010001, 106, 54, 50, 15
+  CONTROL "Cancel", 2, "Button", 0x50010000, 160, 54, 50, 15
 END

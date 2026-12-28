@@ -151,6 +151,20 @@ struct Config {
     // [start]
     std::string startImage, startGlyph, gifPlay;
     float startSize, gifFps;
+    // [style]
+    bool pills, glow;
+    std::string hoverEffect;
+    float pillGap;
+    // [stats]
+    bool cpu, ram, gpu, network;
+    float statsSeconds;
+    // [music]
+    bool nowPlaying, albumArt, mediaButtons, visualiser;
+    float titleWidth, visualiserFps;
+    // [weather]
+    bool weather, fahrenheit;
+    std::string city;
+    float weatherMinutes;
 };
 
 inline Config makeConfig(const Ini& i) {
@@ -198,7 +212,54 @@ inline Config makeConfig(const Ini& i) {
     c.startSize = num(i, "start.size", 32, 12, 110);
     c.gifFps = num(i, "start.gif_max_fps", 15, 1, 30);
     c.gifPlay = lower(str(i, "start.gif_play", "always"));
+
+    c.pills = flag(i, "style.pills", true);
+    c.pillGap = num(i, "style.pill_gap", 8, 2, 60);
+    c.glow = flag(i, "style.accent_glow", true);
+    c.hoverEffect = lower(str(i, "style.hover_effect", "dock"));
+
+    c.cpu = flag(i, "stats.cpu", true);
+    c.ram = flag(i, "stats.ram", true);
+    c.gpu = flag(i, "stats.gpu", true);
+    c.network = flag(i, "stats.network", true);
+    c.statsSeconds = num(i, "stats.seconds", 2, 1, 60);
+
+    c.nowPlaying = flag(i, "music.now_playing", true);
+    c.albumArt = flag(i, "music.album_art", true);
+    c.mediaButtons = flag(i, "music.buttons", true);
+    c.titleWidth = num(i, "music.title_width", 150, 40, 500);
+    c.visualiser = flag(i, "music.visualiser", true);
+    c.visualiserFps = num(i, "music.visualiser_fps", 20, 5, 30);
+
+    c.weather = flag(i, "weather.show", true);
+    c.city = str(i, "weather.city", "");
+    c.fahrenheit = lower(str(i, "weather.units", "celsius")).substr(0, 1) == "f";
+    c.weatherMinutes = num(i, "weather.minutes", 30, 15, 720);
     return c;
+}
+
+// Older settings files lack the newer sections. This adds the missing ones at the end, with their
+// explanations, and leaves everything already in the file alone.
+inline std::string addMissingSections(std::string text, const std::string& defaults) {
+    auto lineStart = [](const std::string& t, const std::string& header) {
+        for (size_t p = t.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0; p < t.size();) {
+            size_t nl = std::min(t.find('\n', p), t.size());
+            if (lower(trim(t.substr(p, nl - p))).compare(0, header.size(), header) == 0) return p;
+            p = nl + 1;
+        }
+        return std::string::npos;
+    };
+    std::string newline = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+    for (const char* h : {"[style]", "[stats]", "[music]", "[weather]"}) {
+        size_t from = lineStart(defaults, h);
+        if (from == std::string::npos || lineStart(text, h) != std::string::npos) continue;
+        std::string part = trim(defaults.substr(from, defaults.find("\n[", from) - from));
+        if (!text.empty() && text.back() != '\n') text += newline;
+        text += newline;
+        for (char ch : part) if (ch == '\n') text += newline; else text += ch;
+        text += newline;
+    }
+    return text;
 }
 
 extern const char* const kDefaultSettings;

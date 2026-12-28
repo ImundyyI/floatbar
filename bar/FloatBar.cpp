@@ -1,16 +1,7 @@
 // FloatBar: a floating, Plasma-style taskbar for Windows 11.
 // Plain Win32 + Direct2D (software) + DirectWrite + WIC. It sleeps until something happens.
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0A00
-#define NOMINMAX
 #include <initguid.h>
-#include <windows.h>
+#include "common.h"
 #include <windowsx.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
@@ -21,116 +12,17 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <uiautomationclient.h>
-#include <shlobj.h>
-#include <knownfolders.h>
 #include <propsys.h>
 #include <commdlg.h>
 #include <wtsapi32.h>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
-#include "settings.h"
-
-using std::wstring;
-
-// ---------------------------------------------------------------- helpers
-
-template <class T> struct Com {
-    T* p = nullptr;
-    Com() = default;
-    Com(const Com& o) : p(o.p) { if (p) p->AddRef(); }
-    Com(Com&& o) noexcept : p(o.p) { o.p = nullptr; }
-    Com& operator=(Com o) { std::swap(p, o.p); return *this; }
-    ~Com() { if (p) p->Release(); }
-    T* operator->() const { return p; }
-    operator T*() const { return p; }
-    T** put() { if (p) p->Release(); p = nullptr; return &p; }
-};
-
-static wstring wide(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    wstring w(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
-    return w;
-}
-static std::string utf8(const wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(n, 0);
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
-    return s;
-}
-static wstring lowerW(wstring s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
-static wstring baseName(const wstring& p) {
-    size_t i = p.find_last_of(L"\\/");
-    return i == wstring::npos ? p : p.substr(i + 1);
-}
-static bool exists(const wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
-
-static wstring exePath() {
-    wchar_t b[MAX_PATH * 4];
-    DWORD n = GetModuleFileNameW(nullptr, b, ARRAYSIZE(b));
-    return wstring(b, n);
-}
-static wstring homeDir() {
-    wchar_t b[MAX_PATH * 4];
-    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", b, ARRAYSIZE(b));
-    return n && n < ARRAYSIZE(b) ? wstring(b, n) : L"C:\\";
-}
-static wstring settingsDir() {
-    static wstring dir;
-    if (dir.empty()) {
-        PWSTR p = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) dir = p;
-        CoTaskMemFree(p);
-        dir += L"\\FloatBar";
-        CreateDirectoryW(dir.c_str(), nullptr);
-    }
-    return dir;
-}
-static wstring settingsFile() { return settingsDir() + L"\\settings.ini"; }
-
-static bool readFile(const wstring& path, std::string& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD size = GetFileSize(h, nullptr), got = 0;
-    bool ok = size < (1u << 20);
-    if (ok) {
-        out.assign(size, 0);
-        ok = size == 0 || (ReadFile(h, &out[0], size, &got, nullptr) && got == size);
-    }
-    CloseHandle(h);
-    return ok;
-}
-// Writes to a temporary file first, so a crash cannot leave half a settings file.
-static bool writeFile(const wstring& path, const std::string& data) {
-    wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD n = 0;
-    bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size();
-    CloseHandle(h);
-    return ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-}
-static bool changeSetting(const char* section, const char* key, const wstring& value) {
-    std::string text;
-    if (!readFile(settingsFile(), text)) {
-        if (exists(settingsFile())) return false; // it is there but unreadable: do not replace it
-        text = kDefaultSettings;
-    }
-    return writeFile(settingsFile(), setIniValue(text, section, key, utf8(value)));
-}
-static wstring resolveSettingPath(const std::string& v) {
-    if (v.empty()) return L"";
-    wchar_t b[2048];
-    DWORD n = ExpandEnvironmentStringsW(wide(v).c_str(), b, ARRAYSIZE(b));
-    wstring p = n && n <= ARRAYSIZE(b) ? b : wide(v);
-    bool absolute = p.size() > 1 && (p[1] == L':' || (p[0] == L'\\' && p[1] == L'\\'));
-    return absolute ? p : settingsDir() + L"\\" + p;
-}
+#include "live.h"
 
 // ---------------------------------------------------------------- the Windows taskbar: hide and restore
 
@@ -776,7 +668,9 @@ static std::vector<Frame> loadAnimation(IWICBitmapDecoder* dec, int box, float f
 
 // ---------------------------------------------------------------- state
 
-enum Kind { kStart, kTask, kTray, kQuick, kBattery, kClock };
+enum Kind { kStart, kTask, kMusic, kWave, kPrev, kPlay, kNext, kCpu, kRam, kGpu, kNet, kTray, kBattery, kQuick, kWeather, kClock };
+// The sections of the bar, from left to right: apps, music, usage, and the rest.
+static int sectionOf(Kind k) { return k <= kTask ? 0 : k <= kNext ? 1 : k <= kNet ? 2 : 3; }
 
 struct Item {
     Kind kind = kTask;
@@ -788,16 +682,25 @@ struct Item {
     Com<ID2D1Bitmap> icon;
     bool minimised = false, flashing = false;
     float hover = 0, active = 0; // 0..1, animated
+    float lift = 0; // how far the icon has risen under the mouse, 0..1
     float shift = 0; // how far it is drawn from its place, while dragging and while sliding back
     D2D1_RECT_F r = {};
 };
 
-enum Timers { tClock = 1, tRefresh, tAnim, tGif, tTip, tReload, tFullscreen, tMonitors, tPins };
+enum Timers { tClock = 1, tRefresh, tAnim, tGif, tTip, tReload, tFullscreen, tMonitors, tPins, tWeather };
 enum Commands { cSettings = 1, cStartImage, cStartReset, cBarImage, cBarReset, cSignIn, cWinBar, cMeasure, cQuit,
-                cMinimise, cRestore, cClose, cNew, cPin, cUnpin };
+                cMinimise, cRestore, cClose, cNew, cPin, cUnpin, cCity, cShow };
+// What the "Show" part of the right-click menu switches on and off. cShow is the first of them.
+struct Switch { const wchar_t* name; const char *section, *key; bool Config::*on; };
+static const Switch kSwitches[] = {
+    {L"CPU", "stats", "cpu", &Config::cpu}, {L"RAM", "stats", "ram", &Config::ram}, {L"GPU", "stats", "gpu", &Config::gpu},
+    {L"Network", "stats", "network", &Config::network}, {L"Now playing", "music", "now_playing", &Config::nowPlaying},
+    {L"Sound visualiser", "music", "visualiser", &Config::visualiser}, {L"Weather", "weather", "show", &Config::weather},
+    {L"Separate sections", "style", "pills", &Config::pills}, {L"Accent glow", "style", "accent_glow", &Config::glow},
+};
 // GUID_POWER_SAVING_STATUS, which some toolchains do not declare
 static const GUID kPowerSaving = {0xE00958C0, 0xC213, 0x4ACE, {0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5}};
-static const UINT WM_APPBAR = WM_APP + 1;
+static const UINT WM_APPBAR = WM_APP + 1, WM_LIVE = WM_APP + 2;
 
 static UINT mPin, mShellHook, mTaskbarCreated, mMenuToggle, mMenuState;
 static Config cfg;
@@ -813,6 +716,13 @@ static HANDLE trayHelper; // while set, the tray popup is being opened and the W
 static wstring clockText, dateText;
 static int batteryPercent = -1;
 static bool charging;
+static Stats usage;
+static std::vector<std::pair<float, float>> traffic; // the last few down and up speeds, oldest first
+static const size_t kTraffic = 30;
+static Track song;
+static BYTE levels[kWaveBars];
+static Weather weather;
+static UINT weatherRetry;
 
 struct MonitorBar;
 static std::vector<std::unique_ptr<MonitorBar>> bars; // one per monitor, the main one first
@@ -1201,6 +1111,11 @@ static void applyWindowsTaskbar() {
     if (want) winBarHidden = hideWindowsTaskbar();
     else if (winBarHidden) { winBarHidden = false; restoreWindowsTaskbar(); }
 }
+static void openThing(const wchar_t* what) { ShellExecuteW(nullptr, L"open", what, nullptr, homeDir().c_str(), SW_SHOWNORMAL); }
+static void askCity() {
+    AllowSetForegroundWindow(ASFW_ANY);
+    if (HANDLE h = spawn(exePath(), L"--city")) CloseHandle(h);
+}
 static void askPicture(const wchar_t* what) {
     AllowSetForegroundWindow(ASFW_ANY);
     if (HANDLE h = spawn(exePath(), wstring(L"--pick ") + what)) CloseHandle(h);
@@ -1230,6 +1145,36 @@ static BOOL CALLBACK findTop(HWND h, LPARAM l) { // the frontmost app window on 
     t->found = h;
     return FALSE;
 }
+static wstring speedText(double v) { // always short, so the bar keeps its width
+    wchar_t b[32];
+    if (v < 1000 * 1024.0) swprintf(b, 32, L"%d KB/s", (int)(v / 1024 + 0.5));
+    else swprintf(b, 32, v < 100 * 1048576.0 ? L"%.1f MB/s" : L"%.0f MB/s", v / 1048576);
+    return b;
+}
+static int usageOf(Kind k) { return k == kCpu ? usage.cpu : k == kRam ? usage.ram : usage.gpu; }
+static wstring percentText(int v) { return v < 0 ? L"--" : std::to_wstring(v) + L"%"; }
+static bool weatherFresh() { return weather.known && weather.city == cfg.city && (long long)time(nullptr) - weather.time < 3 * 3600; }
+static wstring degrees(float t) { return std::to_wstring((int)std::lround(t)) + L"\u00B0"; }
+static wstring weatherLabel() {
+    if (cfg.city.empty()) return L"Set city";
+    return weatherFresh() ? degrees(weather.temp) : L"--";
+}
+static bool showPlayer() { // brings the program that is playing to the front
+    struct Find { wstring app; HWND found; } f = {lowerW(song.app), nullptr};
+    if (f.app.empty()) return false;
+    EnumWindows([](HWND h, LPARAM l) -> BOOL {
+        auto f = (Find*)l;
+        if (!belongsOnBar(h)) return TRUE;
+        wstring exe = lowerW(baseName(windowExe(h)));
+        if (lowerW(windowAppId(h)) != f->app && exe != f->app && exe != f->app + L".exe") return TRUE;
+        f->found = h;
+        return FALSE;
+    }, (LPARAM)&f);
+    if (!f.found) return false;
+    if (IsIconic(f.found)) ShowWindowAsync(f.found, SW_RESTORE);
+    SetForegroundWindow(f.found);
+    return true;
+}
 static void refreshSoon(UINT ms = 60) { SetTimer(mainWindow, tRefresh, ms, nullptr); }
 
 // ---------------------------------------------------------------- one bar on one monitor
@@ -1241,7 +1186,9 @@ struct MonitorBar {
     bool slotStale = false;
     float S = 1; // pixels per DIP on this monitor
     Surface bar, tip;
-    D2D1_RECT_F panel = {};
+    D2D1_RECT_F panel = {};                // everything the bar covers
+    std::vector<D2D1_RECT_F> sections;     // the parts of it that are drawn: one, or several with gaps between them
+    int crowd = 0;                         // how much has been left out to make room for the apps, 0 = nothing
     std::vector<std::shared_ptr<Item>> items;
     std::shared_ptr<Item> hovered, pressed;
     std::shared_ptr<Item> dragged; // set only once the mouse has moved far enough to count as a drag
@@ -1252,12 +1199,15 @@ struct MonitorBar {
     wstring fontName;
     bool nerdFont = false;
     Com<IDWriteTextFormat> fText, fClock, fDate, fGlyph;
-    Com<ID2D1Bitmap> background, panelPicture;
+    Com<ID2D1Bitmap> background, panelPicture, cover, glow;
+    uint32_t glowKey = 0;
+    unsigned coverId = 0;
+    float coverScale = 0;
     wstring backgroundKey, startKey;
     std::vector<Frame> startFrames;
     size_t startFrame = 0;
     // Every finished GIF frame is kept as plain pixels, so from the second loop on a frame is a memory copy and
-    // Direct2D is not involved. Any other repaint throws the kept frames away.
+    // Direct2D is not involved. Any other repaint of the start button throws the kept frames away.
     std::vector<std::vector<uint32_t>> startCells;
 
     ~MonitorBar() {
@@ -1306,6 +1256,7 @@ struct MonitorBar {
             DWRITE_TRIMMING tr = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
             gDW->CreateEllipsisTrimmingSign(fText, dots.put());
             fText->SetTrimming(&tr, dots);
+            if (fDate) fDate->SetTrimming(&tr, dots);
         }
     }
     void loadIcon(Item& it) {
@@ -1416,18 +1367,53 @@ struct MonitorBar {
         auto add = [&](Kind k) { auto i = std::make_shared<Item>(); i->kind = k; items.push_back(i); };
         add(kStart);
         items.insert(items.end(), keep.begin(), keep.end());
+        if (cfg.nowPlaying) add(kMusic);
+        if (cfg.visualiser) add(kWave);
+        if (cfg.nowPlaying && cfg.mediaButtons) { add(kPrev); add(kPlay); add(kNext); }
+        if (cfg.cpu) add(kCpu);
+        if (cfg.ram) add(kRam);
+        if (cfg.gpu) add(kGpu);
+        if (cfg.network) add(kNet);
         if (cfg.tray) add(kTray);
         if (cfg.battery && batteryPercent >= 0) add(kBattery);
         if (cfg.quick) add(kQuick);
+        if (cfg.weather) add(kWeather);
         add(kClock);
         hovered = pressed = nullptr;
     }
+    // Music only shows while a player is open. When the apps need the room, the extras give way one after another.
+    bool shown(Kind k) {
+        switch (k) {
+        case kMusic: case kPrev: case kPlay: case kNext: return song.present && crowd < 4;
+        case kWave: return song.present && crowd < 2;
+        case kNet: return crowd < 2;
+        case kCpu: case kRam: case kGpu: return crowd < 3;
+        case kWeather: return crowd < 5;
+        default: return true;
+        }
+    }
+    static const wchar_t* meterName(Kind k) { return k == kCpu ? L"CPU" : k == kRam ? L"RAM" : L"GPU"; }
+    float coverSize() { return std::min(cfg.height - 18, 32.f) * S; }
     float itemWidth(const Item& i) {
         float square = std::max(cfg.iconSize, 24.f) + 16;
         switch (i.kind) {
         case kStart: return (cfg.startSize + 14) * S;
         case kTask: return (cfg.titles && i.hwnd ? square + 140 : square) * S;
         case kTray: case kQuick: return 34 * S;
+        case kMusic: {
+            float w = coverSize() + 12 * S;
+            if (crowd >= 1) return w;
+            float t = twoRows() ? std::max(textSize(song.title, fText).width, textSize(song.artist, fDate).width) : textSize(song.title, fText).width;
+            return w + 8 * S + std::min(t, cfg.titleWidth * S);
+        }
+        case kWave: return (kWaveBars * 5 + 10) * S;
+        case kPrev: case kPlay: case kNext: return 28 * S;
+        case kCpu: case kRam: case kGpu: {
+            float value = textSize(L"100%", fText).width, name = textSize(meterName(i.kind), fDate).width;
+            return (twoRows() ? std::max(value, name) : value + name + 5 * S) + 43 * S;
+        }
+        case kNet: return netTextWidth() + 76 * S;
+        case kWeather: return textSize(weatherLabel(), fText).width + 42 * S;
         case kBattery: return textSize(batteryLabel(), fText).width + 42 * S;
         case kClock: {
             float w = textSize(clockLine(), fClock).width;
@@ -1437,6 +1423,8 @@ struct MonitorBar {
         }
         return 0;
     }
+    static bool twoRows() { return cfg.height >= 40; }
+    float netTextWidth() { return textSize(L"\u2193 99.9 MB/s", fDate).width; }
     // Works out the strip of screen the bar sits in, and keeps maximised windows out of it.
     // Windows re-lays out every window when that space changes, so it is only told when the space really does change.
     RECT reserveSpace(int strip) {
@@ -1475,42 +1463,73 @@ struct MonitorBar {
         bar.y = r.top;
         int full = r.right - r.left;
 
-        float gap = 4 * S, pad = 7 * S, margin = cfg.margin * S, left = 0, tasks = 0, right = 0;
+        float gap = 4 * S, pad = 7 * S, margin = cfg.margin * S, left = 0, tasks = 0;
+        float least = 0; // what the apps need: window names can be cut short, icons cannot
+        float between = cfg.pills ? cfg.pillGap * S : 8 * S, inside = cfg.pills ? 2 * pad : 0; // around each section
         int nTasks = 0, nPinned = 0;
         float own = 0; // width of the apps that are not pinned
         for (auto& i : items) {
+            if (i->kind == kStart) left += itemWidth(*i);
+            if (i->kind != kTask) continue;
             float w = itemWidth(*i);
-            if (i->kind == kStart) left += w;
-            else if (i->kind == kTask) {
-                tasks += w + gap;
-                nTasks++;
-                if (i->pin.empty()) own += w + gap; else nPinned++;
-            }
-            else right += w;
+            tasks += w + gap;
+            least += (std::max(cfg.iconSize, 24.f) + 16) * S + gap;
+            nTasks++;
+            if (i->pin.empty()) own += w + gap; else nPinned++;
         }
         divider = nPinned && nPinned < nTasks ? 9 * S : 0;
-        float room = full - 2 * margin - 2 * pad - left - right - 3 * gap - divider;
+        float width[4], right, room;
+        for (crowd = 0;; crowd++) {
+            right = 0;
+            for (float& w : width) w = 0;
+            for (auto& i : items) if (i->kind > kTask && shown(i->kind)) width[sectionOf(i->kind)] += itemWidth(*i);
+            for (float w : width) if (w > 0) right += w + inside + between;
+            room = full - 2 * margin - 2 * pad - left - 2 * gap - divider - right;
+            if (least <= room || crowd == 5) break;
+        }
         float squeeze = tasks > room && nTasks ? std::max(0.f, room) / tasks : 1;
-        float inner = left + right + 3 * gap + tasks * squeeze + divider;
+        float inner = left + 2 * gap + tasks * squeeze + divider + right;
         int w = cfg.fit ? std::min(full, (int)std::ceil(inner + 2 * pad + 2 * margin)) : full;
         if (cfg.fit) bar.x += (full - w) / 2;
         bar.resize(w, strip);
         panel = {margin, margin, w - margin, strip - margin};
 
         float top = panel.top + 5 * S, bottom = panel.bottom - 5 * S;
-        float x = panel.left + pad, rx = panel.right - pad;
-        for (auto it = items.rbegin(); it != items.rend(); ++it)
-            if ((*it)->kind != kStart && (*it)->kind != kTask) {
-                float iw = itemWidth(**it);
-                (*it)->r = {rx - iw, top, rx, bottom};
-                rx -= iw;
-            }
+        float x = panel.left + pad, rx = panel.right - (cfg.pills ? 0 : pad);
+        std::vector<D2D1_RECT_F> parts;
+        for (int k = 3; k > 0; k--) {
+            if (width[k] <= 0) continue;
+            parts.push_back({rx - width[k] - inside, panel.top, rx, panel.bottom});
+            float ix = rx - inside / 2;
+            for (auto it = items.rbegin(); it != items.rend(); ++it)
+                if (sectionOf((*it)->kind) == k && shown((*it)->kind)) {
+                    float iw = itemWidth(**it);
+                    (*it)->r = {ix - iw, top, ix, bottom};
+                    ix -= iw;
+                }
+            rx -= width[k] + inside + between;
+        }
+        for (auto& i : items) if (i->kind > kTask && !shown(i->kind)) {
+            i->r = {-9999, 0, -9999, 0};
+            if (hovered == i) hovered = nullptr;
+        }
         for (auto& i : items) if (i->kind == kStart) { i->r = {x, top, x + left, bottom}; x += left + 2 * gap; }
         tasksLeft = x;
-        tasksRight = rx - gap;
+        tasksRight = rx - (cfg.pills ? pad : 0);
         ownWidth = own * squeeze;
         taskSqueeze = squeeze;
         placeTasks();
+        if (!cfg.pills) { sections = {panel}; return; }
+        float pinnedEnd = tasksLeft - 2 * gap, end = 0, ownStart = 1e9f;
+        for (auto& i : items) if (i->kind == kTask) {
+            if (i->pin.empty()) { ownStart = std::min(ownStart, i->r.left); end = std::max(end, i->r.right); }
+            else pinnedEnd = std::max(pinnedEnd, i->r.right);
+        }
+        if (end > 0 && ownStart - pinnedEnd > 2 * pad + between + divider) { // centred apps get a section of their own
+            sections = {{panel.left, panel.top, pinnedEnd + pad, panel.bottom}, {ownStart - pad, panel.top, end + pad, panel.bottom}};
+            divider = 0;
+        } else sections = {{panel.left, panel.top, std::max(pinnedEnd, end) + pad, panel.bottom}};
+        sections.insert(sections.end(), parts.rbegin(), parts.rend());
     }
     float divider = 0, tasksLeft = 0, tasksRight = 0, ownWidth = 0, taskSqueeze = 1;
     // Pinned apps sit beside the start button, then the other running apps, either straight after or centred.
@@ -1610,6 +1629,25 @@ struct MonitorBar {
         if (auto d = openPicture(resolveSettingPath(cfg.startImage)))
             startFrames = loadAnimation(d, (int)lroundf(cfg.startSize * S), cfg.gifFps);
     }
+    void loadCover() {
+        float size = coverSize();
+        if (coverId == song.artId && coverScale == size && (cover || song.art.empty())) return;
+        cover = {};
+        coverId = song.artId;
+        coverScale = size;
+        if (song.art.empty() || !cfg.nowPlaying) return;
+        Com<IWICStream> data;
+        Com<IWICBitmapDecoder> d;
+        Com<IWICBitmapFrameDecode> f;
+        Com<IWICBitmapClipper> clip;
+        UINT w = 0, h = 0;
+        if (FAILED(gWIC->CreateStream(data.put())) || FAILED(data->InitializeFromMemory(song.art.data(), (DWORD)song.art.size())) ||
+            FAILED(gWIC->CreateDecoderFromStream(data, nullptr, WICDecodeMetadataCacheOnDemand, d.put())) ||
+            FAILED(d->GetFrame(0, f.put())) || FAILED(f->GetSize(&w, &h)) || !w || !h || FAILED(gWIC->CreateBitmapClipper(clip.put()))) return;
+        int side = (int)std::min(w, h), px = (int)lroundf(size); // the middle square of it: video covers are wide
+        WICRect c = {((int)w - side) / 2, ((int)h - side) / 2, side, side};
+        if (SUCCEEDED(clip->Initialize(f, &c))) cover = bitmapFrom(clip, px, px);
+    }
     void loadBackground() {
         wstring path = resolveSettingPath(cfg.image);
         D2D1_SIZE_F size = {panel.right - panel.left, panel.bottom - panel.top};
@@ -1640,32 +1678,237 @@ struct MonitorBar {
         // Nearly invisible pixels out to the screen edge, so a click in the gap below a button still lands on it.
         gRT->FillRectangle(D2D1::RectF(0, 0, (float)bar.w, (float)bar.h), brush(0x000000, 1 / 255.f));
         float rad = cfg.radius * S;
-        if (cfg.shadow) {
-            int n = (int)std::min(9 * S, cfg.margin * S);
-            for (int i = n; i > 0; i--) {
-                float k = 1 - (float)i / (n + 1);
-                auto r = shrink(panel, (float)-i);
-                r.top += 2 * S; r.bottom += 1 * S;
-                gRT->DrawRoundedRectangle(rounded(r, rad + i), brush(0x000000, 0.26f * k * k), 1.6f);
-            }
-        }
-        auto rr = rounded(panel, rad);
-        gRT->FillRoundedRectangle(rr, brush(cfg.bg, cfg.opacity));
+        Com<ID2D1BitmapBrush> picture;
         if (background) {
-            Com<ID2D1BitmapBrush> b;
             auto wrap = cfg.imageFit == "tile" ? D2D1_EXTEND_MODE_WRAP : D2D1_EXTEND_MODE_CLAMP;
             gRT->CreateBitmapBrush(background, D2D1::BitmapBrushProperties(wrap, wrap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
                                    D2D1::BrushProperties(cfg.imageOpacity, D2D1::Matrix3x2F::Translation(panel.left, panel.top)),
-                                   b.put());
-            if (b) gRT->FillRoundedRectangle(rr, b);
-            if (cfg.imageDim > 0) gRT->FillRoundedRectangle(rr, brush(cfg.bg, cfg.imageDim));
+                                   picture.put());
         }
-        auto edge = rounded(shrink(panel, 0.5f * S), rad - 0.5f * S);
-        if (cfg.gradientBorder) {
-            if (auto g = gradient(cfg.accent, cfg.accent2, 0.75f, panel.left, panel.right)) gRT->DrawRoundedRectangle(edge, g, S);
+        auto line = cfg.gradientBorder ? gradient(cfg.accent, cfg.accent2, 0.75f, panel.left, panel.right) : Com<ID2D1LinearGradientBrush>();
+        for (auto& part : sections) { // the picture and the border colours run on from one section to the next
+            if (cfg.shadow) {
+                int n = (int)std::min({9 * S, cfg.margin * S, sections.size() > 1 ? cfg.pillGap * S : 99.f});
+                for (int i = n; i > 0; i--) {
+                    float k = 1 - (float)i / (n + 1);
+                    auto r = shrink(part, (float)-i);
+                    r.top += 2 * S; r.bottom += 1 * S;
+                    gRT->DrawRoundedRectangle(rounded(r, rad + i), brush(0x000000, 0.26f * k * k), 1.6f);
+                }
+            }
+            auto rr = rounded(part, rad);
+            gRT->FillRoundedRectangle(rr, brush(cfg.bg, cfg.opacity));
+            if (picture) {
+                gRT->FillRoundedRectangle(rr, picture);
+                if (cfg.imageDim > 0) gRT->FillRoundedRectangle(rr, brush(cfg.bg, cfg.imageDim));
+            }
+            auto edge = rounded(shrink(part, 0.5f * S), rad - 0.5f * S);
+            if (line) gRT->DrawRoundedRectangle(edge, line, S);
+            else gRT->DrawRoundedRectangle(edge, brush(cfg.border), S);
+        }
+    }
+    // ---- the live parts
+    static uint32_t loadColour(int v) { return v >= 85 ? 0xF7768E : v >= 60 ? 0xE0AF68 : cfg.accent; }
+    // Short straight lines, a fortieth of a circle at most: at this size they cannot be told from a curve.
+    // Angles run clockwise from the top.
+    static void addArc(ID2D1GeometrySink* k, float x, float y, float R, float from, float to) {
+        int n = std::max(1, (int)std::ceil(std::abs(to - from) / 0.16f));
+        for (int j = 1; j <= n; j++) {
+            float a = from + (to - from) * j / n;
+            k->AddLine({x + R * std::sin(a), y - R * std::cos(a)});
+        }
+    }
+    void drawMeter(const Item& i, const D2D1_RECT_F& r, float cy, ID2D1Brush* ink, ID2D1Brush* soft) {
+        int v = usageOf(i.kind);
+        float R = 10.5f * S, x = r.left + 8 * S + R, wide = 3.2f * S;
+        gRT->DrawEllipse({{x, cy}, R, R}, brush(cfg.border), wide);
+        auto b = brush(loadColour(v));
+        if (v >= 99) gRT->DrawEllipse({{x, cy}, R, R}, b, wide);
+        else if (v > 0) {
+            Com<ID2D1PathGeometry> g;
+            Com<ID2D1GeometrySink> k;
+            if (SUCCEEDED(gD2D->CreatePathGeometry(g.put())) && SUCCEEDED(g->Open(k.put()))) {
+                k->BeginFigure({x, cy - R}, D2D1_FIGURE_BEGIN_HOLLOW);
+                addArc(k, x, cy, R, 0, 6.2831853f * v / 100);
+                k->EndFigure(D2D1_FIGURE_END_OPEN);
+                k->Close();
+                gRT->DrawGeometry(g, b, wide);
+            }
+        }
+        float t = x + R + 8 * S;
+        wstring name = meterName(i.kind), value = percentText(v);
+        if (twoRows()) {
+            float h1 = textSize(name, fDate).height, h2 = textSize(value, fText).height, y = cy - (h1 + h2) / 2;
+            drawText(name, fDate, {t, y, r.right, y + h1}, soft);
+            drawText(value, fText, {t, y + h1, r.right, y + h1 + h2}, ink);
         } else {
-            gRT->DrawRoundedRectangle(edge, brush(cfg.border), S);
+            drawText(name, fDate, {t, r.top, r.right, r.bottom}, soft);
+            drawText(value, fText, {t + textSize(name, fDate).width + 5 * S, r.top, r.right, r.bottom}, ink);
         }
+    }
+    void drawNetwork(const D2D1_RECT_F& r, float cy, ID2D1Brush* soft) {
+        D2D1_RECT_F g = {r.left + 8 * S, r.top + 7 * S, r.left + 60 * S, r.bottom - 7 * S};
+        auto in = brush(cfg.accent), out = brush(cfg.accent2);
+        float most = 128 * 1024; // so that a trickle does not look like a flood
+        for (auto& t : traffic) most = std::max({most, t.first, t.second});
+        gRT->DrawLine({g.left, g.bottom}, {g.right, g.bottom}, brush(cfg.border), S);
+        for (int up = 1; up >= 0; up--) {
+            if (traffic.size() < 2) break;
+            for (int fill = up ? 0 : 1; fill >= 0; fill--) { // the download line also has a soft area below it
+                Com<ID2D1PathGeometry> path;
+                Com<ID2D1GeometrySink> k;
+                if (FAILED(gD2D->CreatePathGeometry(path.put())) || FAILED(path->Open(k.put()))) break;
+                float step = (g.right - g.left) / (kTraffic - 1), x = g.right - step * (traffic.size() - 1);
+                auto y = [&](size_t n) { return g.bottom - (g.bottom - g.top) * (up ? traffic[n].second : traffic[n].first) / most; };
+                k->BeginFigure({x, fill ? g.bottom : y(0)}, fill ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+                for (size_t n = fill ? 0 : 1; n < traffic.size(); n++) k->AddLine({x + step * n, y(n)});
+                if (fill) k->AddLine({g.right, g.bottom});
+                k->EndFigure(fill ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+                k->Close();
+                if (fill) gRT->FillGeometry(path, brush(cfg.accent, 0.22f));
+                else gRT->DrawGeometry(path, up ? out : in, 1.3f * S);
+            }
+        }
+        float t = g.right + 8 * S, arrow = textSize(L"\u2193 ", fDate).width, h = textSize(L"0", fDate).height;
+        for (int up = 0; up < (twoRows() ? 2 : 1); up++) {
+            float y = twoRows() ? cy + (up ? 0.5f * S : -h - 0.5f * S) : cy - h / 2;
+            drawText(up ? L"\u2191" : L"\u2193", fDate, {t, y, t + arrow, y + h}, up ? out : in);
+            drawText(speedText(up ? usage.up : usage.down), fDate, {t + arrow, y, r.right, y + h}, soft);
+        }
+    }
+    void drawMusic(const D2D1_RECT_F& r, float cy, ID2D1Brush* ink, ID2D1Brush* soft) {
+        float size = coverSize(), x = std::round(r.left + 6 * S), y = std::round(cy - size / 2);
+        auto box = rounded({x, y, x + size, y + size}, std::min(cfg.radius, 7.f) * S);
+        if (cover) {
+            Com<ID2D1BitmapBrush> b;
+            gRT->CreateBitmapBrush(cover, D2D1::BitmapBrushProperties(), D2D1::BrushProperties(1, D2D1::Matrix3x2F::Translation(x, y)), b.put());
+            if (b) gRT->FillRoundedRectangle(box, b);
+        } else { // a note on the accent colours
+            if (auto g = gradient(cfg.accent, cfg.accent2, 1, x, x + size)) gRT->FillRoundedRectangle(box, g);
+            auto dark = brush(cfg.bg);
+            float u = size / 30, nx = x + size / 2, ny = y + size / 2;
+            gRT->FillEllipse({{nx - 5 * u, ny + 6 * u}, 3.2f * u, 2.6f * u}, dark);
+            gRT->FillEllipse({{nx + 5 * u, ny + 4 * u}, 3.2f * u, 2.6f * u}, dark);
+            gRT->DrawLine({nx - 2.6f * u, ny + 6 * u}, {nx - 2.6f * u, ny - 6 * u}, dark, 1.6f * u);
+            gRT->DrawLine({nx + 7.4f * u, ny + 4 * u}, {nx + 7.4f * u, ny - 8 * u}, dark, 1.6f * u);
+            gRT->DrawLine({nx - 3.2f * u, ny - 6 * u}, {nx + 8 * u, ny - 8 * u}, dark, 3 * u);
+        }
+        if (crowd >= 1) return;
+        float t = x + size + 8 * S, e = r.right - 6 * S + 2 * S;
+        if (twoRows() && !song.artist.empty()) {
+            float h1 = textSize(L"0", fText).height, h2 = textSize(L"0", fDate).height, ty = cy - (h1 + h2) / 2;
+            drawText(song.title, fText, {t, ty, e, ty + h1}, ink);
+            drawText(song.artist, fDate, {t, ty + h1, e, ty + h1 + h2}, soft);
+        } else drawText(song.title, fText, {t, r.top, e, r.bottom}, ink);
+    }
+    template <class F> void forWaveBars(const D2D1_RECT_F& r, F each) {
+        float cy = (r.top + r.bottom) / 2, most = (r.bottom - r.top - 10 * S) / 2, wide = std::max(2.f, std::round(3 * S));
+        for (int k = 0; k < kWaveBars; k++) {
+            float h = std::max(wide / 2, most * levels[k] / 24), x = std::round(r.left + (6 + 5 * k) * S);
+            each(k, x, x + wide, cy - h, cy + h);
+        }
+    }
+    void drawWave(const D2D1_RECT_F& r) {
+        auto g = gradient(cfg.accent, cfg.accent2, song.playing ? 1 : 0.45f, r.left, r.right);
+        if (g && !waveHidden) forWaveBars(r, [&](int, float x0, float x1, float y0, float y1) { gRT->FillRoundedRectangle(rounded({x0, y0, x1, y1}, x1 - x0), g); });
+    }
+    void drawTriangle(float x0, float x1, float cy, float h, ID2D1Brush* b) { // pointing from x0 to x1
+        Com<ID2D1PathGeometry> g;
+        Com<ID2D1GeometrySink> k;
+        if (FAILED(gD2D->CreatePathGeometry(g.put())) || FAILED(g->Open(k.put()))) return;
+        k->BeginFigure({x0, cy - h}, D2D1_FIGURE_BEGIN_FILLED);
+        k->AddLine({x1, cy});
+        k->AddLine({x0, cy + h});
+        k->EndFigure(D2D1_FIGURE_END_CLOSED);
+        k->Close();
+        gRT->FillGeometry(g, b);
+    }
+    void drawMediaButton(Kind kind, float cx, float cy) {
+        bool can = kind == kPlay || (kind == kNext ? song.canNext : song.canPrev);
+        auto b = brush(kind == kPlay ? cfg.text : cfg.muted, can ? 1 : 0.4f);
+        float u = S;
+        if (kind == kPlay && song.playing)
+            for (int k = -1; k <= 1; k += 2) gRT->FillRoundedRectangle(rounded({cx + k * 3.4f * u - 1.6f * u, cy - 6 * u, cx + k * 3.4f * u + 1.6f * u, cy + 6 * u}, u), b);
+        else if (kind == kPlay) drawTriangle(cx - 4 * u, cx + 7 * u, cy, 6.5f * u, b);
+        else {
+            float d = kind == kNext ? 1.f : -1.f;
+            drawTriangle(cx - d * 5 * u, cx + d * 3 * u, cy, 5 * u, b);
+            gRT->DrawLine({cx + d * 4.4f * u, cy - 5 * u}, {cx + d * 4.4f * u, cy + 5 * u}, b, 1.8f * u);
+        }
+    }
+    void drawCloud(float x, float y, float u, ID2D1Brush* b) {
+        gRT->FillEllipse({{x - 4 * u, y + 1 * u}, 4 * u, 4 * u}, b);
+        gRT->FillEllipse({{x + 1 * u, y - 2 * u}, 5.4f * u, 5.4f * u}, b);
+        gRT->FillEllipse({{x + 6 * u, y + 1.6f * u}, 3.4f * u, 3.4f * u}, b);
+        gRT->FillRoundedRectangle(rounded({x - 7 * u, y, x + 9 * u, y + 5 * u}, 2.5f * u), b);
+    }
+    void drawWeather(const D2D1_RECT_F& r, float cy, ID2D1Brush* ink) {
+        float x = r.left + 19 * S, u = S;
+        int c = weatherFresh() ? weather.code : -1;
+        auto cloud = brush(cfg.muted), sun = brush(0xE0AF68), wet = brush(cfg.accent), white = brush(cfg.text);
+        auto sky = [&](float sx, float sy, float k) { // the sun, or the moon at night
+            if (weather.day) {
+                gRT->FillEllipse({{sx, sy}, 4 * k, 4 * k}, sun);
+                for (int n = 0; n < 8; n++) {
+                    float a = n * 0.7853982f, ca = std::cos(a), sa = std::sin(a);
+                    gRT->DrawLine({sx + 6 * k * ca, sy + 6 * k * sa}, {sx + 8.2f * k * ca, sy + 8.2f * k * sa}, sun, 1.5f * k);
+                }
+            } else {
+                Com<ID2D1PathGeometry> g;
+                Com<ID2D1GeometrySink> p;
+                if (FAILED(gD2D->CreatePathGeometry(g.put())) || FAILED(g->Open(p.put()))) return;
+                // Two circles through the same two points: the outer edge the long way round, then back along the inner one.
+                float R = 7 * k, r2 = 5.8f * k, off = 4 * k, along = (R * R - r2 * r2 + off * off) / (2 * off);
+                float outer = std::acos(along / R), inner = std::acos((along - off) / r2), turn = 0.7853982f; // opens to the upper right
+                p->BeginFigure({sx + R * std::sin(turn + outer), sy - R * std::cos(turn + outer)}, D2D1_FIGURE_BEGIN_FILLED);
+                addArc(p, sx, sy, R, turn + outer, turn + 6.2831853f - outer);
+                addArc(p, sx + off * std::sin(turn), sy - off * std::cos(turn), r2, turn + 6.2831853f - inner, turn + inner);
+                p->EndFigure(D2D1_FIGURE_END_CLOSED);
+                p->Close();
+                gRT->FillGeometry(g, brush(cfg.accent2));
+            }
+        };
+        bool storm = c >= 95, snow = (c >= 71 && c <= 77) || c == 85 || c == 86, rain = !storm && !snow && c >= 51, fog = c == 45 || c == 48;
+        if (c < 0) drawCloud(x, cy, u, brush(cfg.border));
+        else if (c <= 1) sky(x, cy, u);
+        else if (c == 2) { sky(x + 4 * u, cy - 3 * u, 0.8f * u); drawCloud(x - 1 * u, cy + 2 * u, 0.9f * u, cloud); }
+        else if (fog) for (int k = -1; k <= 1; k++) gRT->DrawLine({x - (8 - (k == 0 ? 0 : 2)) * u, cy + k * 4 * u}, {x + (8 - (k == 0 ? 2 : 0)) * u, cy + k * 4 * u}, cloud, 1.8f * u);
+        else drawCloud(x - u, cy - (rain || snow || storm ? 3 : 0) * u, u, cloud);
+        for (int k = -1; k <= 1; k++) {
+            float dx = x + k * 5 * u, dy = cy + 5 * u;
+            if (rain) gRT->DrawLine({dx + u, dy - 0.5f * u}, {dx - 0.8f * u, dy + 4 * u}, wet, 1.5f * u);
+            if (snow) gRT->FillEllipse({{dx, dy + 2 * u}, 1.5f * u, 1.5f * u}, white);
+        }
+        if (storm) {
+            gRT->DrawLine({x + 2 * u, cy + u}, {x - 2 * u, cy + 6 * u}, sun, 1.8f * u);
+            gRT->DrawLine({x - 2 * u, cy + 6 * u}, {x + 2 * u, cy + 6 * u}, sun, 1.8f * u);
+            gRT->DrawLine({x + 2 * u, cy + 6 * u}, {x - 1 * u, cy + 11 * u}, sun, 1.8f * u);
+        }
+        drawText(weatherLabel(), fText, {r.left + 33 * S, r.top, r.right, r.bottom}, ink);
+    }
+    // A soft light rising from the edge under the app that is being used. Worked out once as a small picture.
+    void drawGlow(const D2D1_RECT_F& r, float a) {
+        const int w = 64, h = 32;
+        uint32_t key = cfg.accent * 31 + cfg.accent2 * 2 + cfg.top;
+        if (!glow || glowKey != key) {
+            std::vector<uint32_t> px(w * h);
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                float dx = (x + 0.5f - w / 2) / (w / 2), dy = (cfg.top ? y + 0.5f : h - y - 0.5f) / h;
+                float d = std::min(1.f, std::sqrt(dx * dx + dy * dy)), al = 0.7f * (1 - d) * (1 - d) * (1 + d);
+                uint32_t c = (uint32_t)(al * 255 + 0.5f) << 24;
+                for (int k = 0; k < 24; k += 8) {
+                    float v = ((cfg.accent >> k) & 255) * (1 - d) + ((cfg.accent2 >> k) & 255) * d;
+                    c |= (uint32_t)(v * al + 0.5f) << k;
+                }
+                px[y * w + x] = c;
+            }
+            glow = {};
+            gRT->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 4,
+                              D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96), glow.put());
+            glowKey = key;
+        }
+        D2D1_RECT_F to = {r.left - 2 * S, cfg.top ? panel.top + S : r.bottom - 25 * S, r.right + 2 * S, cfg.top ? r.top + 25 * S : panel.bottom - S};
+        if (glow) gRT->DrawBitmap(glow, to, a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     void drawStart(const Item& i, float cx, float cy) {
         float size = cfg.startSize * S * (1 + 0.06f * i.hover);
@@ -1712,7 +1955,14 @@ struct MonitorBar {
         case kTask: {
             float px = std::min(cfg.iconSize * S, std::max(4.f, r.right - r.left - 4 * S));
             float ix = cfg.titles && i.hwnd ? r.left + std::min((r.right - r.left) / 2, px / 2 + 8 * S) : cx;
-            if (i.icon) drawBitmap(i.icon, ix, cy - S, px, px, i.minimised ? 0.6f : 1);
+            if (cfg.glow && i.active > 0.01f) drawGlow(r, i.active);
+            if (i.icon) {
+                float e = i.lift * i.lift * (3 - 2 * i.lift), grow = cfg.hoverEffect == "lift" ? 0 : 0.24f, rise = cfg.hoverEffect == "grow" ? 0 : 4;
+                float big = std::min(px * (1 + grow * e), std::max(px, r.bottom - r.top + S)), y = cy - S + (cfg.top ? 1 : -1) * rise * S * e;
+                float alpha = i.minimised ? 0.6f + 0.4f * e : 1;
+                if (e == 0) drawBitmap(i.icon, ix, cy - S, px, px, alpha);
+                else gRT->DrawBitmap(i.icon, D2D1::RectF(ix - big / 2, y - big / 2, ix + big / 2, y + big / 2), alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
             if (cfg.titles && i.hwnd) {
                 D2D1_RECT_F t = {ix + px / 2 + 8 * S, r.top, r.right - 8 * S, r.bottom - 2 * S};
                 if (t.right > t.left + 8 * S) drawText(i.title, fText, t, i.active > 0.5f ? ink : soft);
@@ -1728,6 +1978,12 @@ struct MonitorBar {
             }
             break;
         }
+        case kMusic: drawMusic(r, cy, ink, soft); break;
+        case kWave: drawWave(r); break;
+        case kPrev: case kPlay: case kNext: drawMediaButton(i.kind, cx, cy); break;
+        case kCpu: case kRam: case kGpu: drawMeter(i, r, cy, ink, soft); break;
+        case kNet: drawNetwork(r, cy, soft); break;
+        case kWeather: drawWeather(r, cy, ink); break;
         case kTray: { // chevron
             float d = 4.5f * S, up = (cfg.top != peeking) ? -1.f : 1.f;
             gRT->DrawLine({cx - d, cy + up * d / 2}, {cx, cy - up * d / 2}, soft, 1.6f * S);
@@ -1776,29 +2032,31 @@ struct MonitorBar {
                           D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96),
                           panelPicture.put());
     }
+    void drawBar(const RECT& r) { // whatever of the bar lies in r
+        // The panel is drawn once and copied from then on, so a GIF frame costs two small copies.
+        if (panelPicture) {
+            auto d = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
+            gRT->DrawBitmap(panelPicture, d, 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, d);
+        } else drawPanel();
+        if (divider > 0) {
+            float end = 0;
+            for (auto& i : items) if (i->kind == kTask && !i->pin.empty()) end = std::max(end, i->r.right);
+            float x = end + (4 * S * taskSqueeze + divider) / 2, cy = (panel.top + panel.bottom) / 2;
+            gRT->DrawLine({x, cy - 9 * S}, {x, cy + 9 * S}, brush(cfg.border), S);
+        }
+        for (int top = 0; top < 2; top++) // what is being dragged goes over the rest
+            for (auto& i : items) {
+                if ((dragged && i->kind == kTask && together(*i, *dragged)) != (top == 1)) continue;
+                RECT o = outer(placeOf(*i)), x;
+                if (IntersectRect(&x, &o, &r)) drawItem(*i);
+            }
+    }
     void repaint(const RECT* dirty = nullptr) {
         if (fullscreen) return;
-        startCells.clear();
-        RECT r = dirty ? *dirty : RECT{0, 0, bar.w, bar.h};
-        bool ok = bar.paint(r, [&] {
-            // The panel is drawn once and copied from then on, so a GIF frame costs two small copies.
-            if (panelPicture) {
-                auto d = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
-                gRT->DrawBitmap(panelPicture, d, 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, d);
-            } else drawPanel();
-            if (divider > 0) {
-                float end = 0;
-                for (auto& i : items) if (i->kind == kTask && !i->pin.empty()) end = std::max(end, i->r.right);
-                float x = end + (4 * S * taskSqueeze + divider) / 2, cy = (panel.top + panel.bottom) / 2;
-                gRT->DrawLine({x, cy - 9 * S}, {x, cy + 9 * S}, brush(cfg.border), S);
-            }
-            for (int top = 0; top < 2; top++) // what is being dragged goes over the rest
-                for (auto& i : items) {
-                    if ((dragged && i->kind == kTask && together(*i, *dragged)) != (top == 1)) continue;
-                    RECT o = outer(placeOf(*i)), x;
-                    if (IntersectRect(&x, &o, &r)) drawItem(*i);
-                }
-        });
+        RECT r = dirty ? *dirty : RECT{0, 0, bar.w, bar.h}, x;
+        if (!items.empty()) { RECT s = outer(items.front()->r); if (IntersectRect(&x, &s, &r)) startCells.clear(); }
+        for (auto& i : items) if (i->kind == kWave) { RECT s = outer(i->r); if (IntersectRect(&x, &s, &r)) waveBase.clear(); }
+        bool ok = bar.paint(r, [&] { drawBar(r); });
 #ifdef FLOATBAR_DUMP // test builds only: the bar's pixels, with transparency, for checking without a compositor
         GdiFlush();
         if (HANDLE f = CreateFileW(L"dump.raw", GENERIC_WRITE, 7, nullptr, CREATE_ALWAYS, 0, nullptr); f != INVALID_HANDLE_VALUE) {
@@ -1808,9 +2066,6 @@ struct MonitorBar {
 #endif
         if (!ok) graphicsLost();
     }
-    // Every finished GIF frame is kept as plain pixels, so from the second loop on a frame is a memory copy and
-    // Direct2D is not involved. Any other repaint throws the kept frames away.
-
     void copyCell(const RECT& r, std::vector<uint32_t>& cell, bool save) {
         int cw = r.right - r.left;
         if (save) cell.resize((size_t)cw * (r.bottom - r.top));
@@ -1838,10 +2093,56 @@ struct MonitorBar {
         copyCell(r, kept[startFrame], true);
         startCells = std::move(kept);
     }
+    // The visualiser moves many times a second, so its frames do without Direct2D: the empty background is kept once,
+    // and each frame is a copy of that with the bars put straight into the bitmap.
+    std::vector<uint32_t> waveBase;
+    bool waveHidden = false;
+    void showWave() {
+        if (fullscreen) return;
+        for (auto& i : items) if (i->kind == kWave && i->r.right > 0) {
+            RECT r = outer(placeOf(*i)), all = {0, 0, bar.w, bar.h};
+            if (!bar.bits || !IntersectRect(&r, &r, &all)) return;
+            if (waveBase.empty()) {
+                waveHidden = true;
+                bool ok = bar.render(r, [&] { drawBar(r); });
+                waveHidden = false;
+                if (!ok) return;
+                copyCell(r, waveBase, true);
+            } else copyCell(r, waveBase, false);
+            forWaveBars(i->r, [&](int k, float x0, float x1, float y0, float y1) {
+                uint32_t c = 0;
+                for (int b = 0; b < 24; b += 8) {
+                    int from = (cfg.accent >> b) & 255, to = (cfg.accent2 >> b) & 255;
+                    c |= (uint32_t)(from + (to - from) * k / (kWaveBars - 1)) << b;
+                }
+                putCapsule(x0, x1, y0, y1, c, song.playing ? 1 : 0.45f);
+            });
+            bar.present(r);
+        }
+    }
+    void putCapsule(float x0, float x1, float y0, float y1, uint32_t c, float alpha) { // an upright bar with round ends
+        float rad = (x1 - x0) / 2, cx = (x0 + x1) / 2, top = y0 + rad, bottom = std::max(top, y1 - rad);
+        for (int y = std::max(0, (int)y0 - 1); y <= std::min(bar.h - 1, (int)y1 + 1); y++)
+            for (int x = std::max(0, (int)x0 - 1); x <= std::min(bar.w - 1, (int)x1 + 1); x++) {
+                float dx = x + 0.5f - cx, dy = y + 0.5f, d = dy < top ? top - dy : dy > bottom ? dy - bottom : 0;
+                float a = std::min(1.f, std::max(0.f, rad + 0.5f - std::sqrt(dx * dx + d * d))) * alpha;
+                if (a <= 0) continue;
+                uint32_t& p = ((uint32_t*)bar.bits)[(size_t)y * bar.w + x];
+                uint32_t out = (uint32_t)(255 * a + (p >> 24) * (1 - a) + 0.5f) << 24;
+                for (int b = 0; b < 24; b += 8) out |= (uint32_t)(((c >> b) & 255) * a + ((p >> b) & 255) * (1 - a) + 0.5f) << b;
+                p = out;
+            }
+    }
+    void repaintKinds(Kind from, Kind to) { // items that sit side by side, in one go
+        RECT all = {};
+        for (auto& i : items) if (i->kind >= from && i->kind <= to && i->r.right > 0) { RECT o = outer(i->r); UnionRect(&all, &all, &o); }
+        if (!IsRectEmpty(&all)) repaint(&all);
+    }
     void repaintItem(const Item& i) { RECT r = outer(placeOf(i)); repaint(&r); }
     void relayout() {
         placeBar();
         loadBackground();
+        loadCover();
         renderPanel();
         RECT now, want = {bar.x, bar.y, bar.x + bar.w, bar.y + bar.h};
         GetWindowRect(bar.hwnd, &now);
@@ -1862,8 +2163,18 @@ struct MonitorBar {
             if (v != to) more = true;
             return true;
         };
+        // In dock mode the apps on either side rise a little too.
+        std::vector<Item*> row;
+        for (auto& i : items) if (i->kind == kTask) row.push_back(i.get());
+        size_t under = row.size();
+        if (!dragged && cfg.hoverEffect != "none") for (size_t k = 0; k < row.size(); k++) if (row[k] == hovered.get()) under = k;
+        std::vector<Item*> moved;
+        for (size_t k = 0; k < row.size(); k++) {
+            float to = under == row.size() ? 0 : k == under ? 1 : cfg.hoverEffect == "dock" && (k + 1 == under || k == under + 1) ? 0.4f : 0;
+            if (move(row[k]->lift, to)) moved.push_back(row[k]);
+        }
         for (auto& i : items) {
-            bool a = move(i->hover, i == hovered ? 1.f : 0.f);
+            bool a = move(i->hover, i == hovered ? 1.f : 0.f) || std::find(moved.begin(), moved.end(), i.get()) != moved.end();
             bool b = move(i->active, i->kind == kTask && i->hwnd && i->hwnd == activeWindow ? 1.f : 0.f);
             if (a || b) repaintItem(*i);
         }
@@ -1907,6 +2218,26 @@ struct MonitorBar {
         case kQuick: s = L"Quick settings"; break;
         case kBattery: s = batteryLabel() + (charging ? L", plugged in" : L", on battery"); break;
         case kClock: s = formatTime("dddd d MMMM yyyy", true); break;
+        case kMusic: s = song.title + (song.artist.empty() ? L"" : L" \u2013 " + song.artist); break;
+        case kWave: break;
+        case kPrev: s = L"Previous"; break;
+        case kPlay: s = song.playing ? L"Pause" : L"Play"; break;
+        case kNext: s = L"Next"; break;
+        case kCpu: s = L"Processor " + percentText(usage.cpu); break;
+        case kGpu: s = usage.gpu < 0 ? L"Windows gives no reading for the graphics card" : L"Graphics card " + percentText(usage.gpu); break;
+        case kRam: {
+            wchar_t b[64];
+            swprintf(b, 64, L"Memory %d%%, %.1f of %.1f GB", std::max(0, usage.ram), usage.ramUsed / 1073741824, usage.ramTotal / 1073741824);
+            s = b;
+            break;
+        }
+        case kNet: s = L"Download " + speedText(usage.down) + L", upload " + speedText(usage.up); break;
+        case kWeather:
+            if (cfg.city.empty()) s = L"Click to set your city for the weather";
+            else if (weather.city == cfg.city && weather.noSuchPlace) s = L"No place called \"" + wide(cfg.city) + L"\" was found. Click to change it";
+            else if (!weatherFresh()) s = L"Waiting for the weather from Open-Meteo.com";
+            else s = wide(weather.place) + L": " + weatherText(weather.code) + L", feels like " + degrees(weather.feels) + L". Weather data by Open-Meteo.com";
+            break;
         }
         if (s.empty()) return;
         auto size = textSize(s, fText);
@@ -1973,6 +2304,17 @@ struct MonitorBar {
             else openTray(i);
             break;
         case kQuick: case kBattery: tapKeys({VK_LWIN, 'A'}); break;
+        case kMusic: if (!showPlayer()) liveMedia(mediaPlayPause); break;
+        case kWave: break;
+        case kPlay: liveMedia(mediaPlayPause); break;
+        case kNext: liveMedia(mediaNext); break;
+        case kPrev: liveMedia(mediaPrev); break;
+        case kCpu: case kRam: case kGpu: openThing(L"taskmgr.exe"); break;
+        case kNet: openThing(L"ms-settings:network-status"); break;
+        case kWeather:
+            if (cfg.city.empty() || weather.noSuchPlace) askCity();
+            else openThing(L"https://open-meteo.com/");
+            break;
         case kClock: tapKeys({VK_LWIN, 'N'}); break;
         }
     }
@@ -1997,6 +2339,11 @@ struct MonitorBar {
             if (!cfg.startImage.empty()) AppendMenuW(m, 0, cStartReset, L"Use the built-in start icon");
             AppendMenuW(m, 0, cBarImage, L"Choose background picture...");
             if (!cfg.image.empty()) AppendMenuW(m, 0, cBarReset, L"Remove background picture");
+            HMENU show = CreatePopupMenu();
+            for (UINT k = 0; k < ARRAYSIZE(kSwitches); k++)
+                AppendMenuW(show, cfg.*kSwitches[k].on ? MF_CHECKED : 0, cShow + k, kSwitches[k].name);
+            AppendMenuW(m, MF_POPUP, (UINT_PTR)show, L"Show");
+            AppendMenuW(m, 0, cCity, L"Weather city...");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(m, startsAtSignIn() ? MF_CHECKED : 0, cSignIn, L"Start at sign-in");
             if (cfg.hideWindows) AppendMenuW(m, peeking ? MF_CHECKED : 0, cWinBar, L"Show the Windows taskbar");
@@ -2023,6 +2370,11 @@ struct MonitorBar {
         case cNew: launchItem(*i); break;
         case cPin: addPin(pinText); break;
         case cUnpin: removePin(i->pin); break;
+        case cCity: askCity(); break;
+        }
+        if (c >= cShow && c < cShow + (int)ARRAYSIZE(kSwitches)) {
+            auto& k = kSwitches[c - cShow];
+            changeSetting(k.section, k.key, cfg.*k.on ? L"false" : L"true");
         }
     }
     void checkFullscreen() {
@@ -2088,8 +2440,70 @@ static void refreshAll() {
     }
     titlesDirty = false;
 }
-static void checkFullscreenAll() { for (auto& b : bars) b->checkFullscreen(); }
-static void updateGifs() { for (auto& b : bars) b->updateGif(); }
+// Reads only what is on the bar, and nothing at all while nobody can see it.
+static void updateLive() {
+    LiveWant w;
+    w.cpu = cfg.cpu; w.ram = cfg.ram; w.gpu = cfg.gpu; w.net = cfg.network;
+    w.track = cfg.nowPlaying;
+    w.art = cfg.nowPlaying && cfg.albumArt;
+    w.wave = cfg.visualiser && !batterySaver;
+    w.statsMs = (int)(cfg.statsSeconds * 1000);
+    w.waveFps = (int)cfg.visualiserFps;
+    w.paused = displayOff || locked;
+    bool covered = !bars.empty();
+    for (auto& b : bars) if (!b->fullscreen) covered = false;
+    if (covered) w.paused = true;
+    liveWant(w);
+}
+static void onLive(WPARAM what) {
+    if (what == newsStats) {
+        Stats before = usage;
+        usage = liveStats();
+        traffic.push_back({(float)usage.down, (float)usage.up});
+        if (traffic.size() > kTraffic) traffic.erase(traffic.begin());
+        bool meters = usage.cpu != before.cpu || usage.ram != before.ram || usage.gpu != before.gpu;
+        bool moved = false; // a flat line at zero does not need drawing again
+        for (auto& t : traffic) if (t.first >= 512 || t.second >= 512) moved = true;
+        if (before.down >= 512 || before.up >= 512) moved = true;
+        for (auto& b : bars) {
+            if (meters && moved) b->repaintKinds(kCpu, kNet);
+            else if (meters) b->repaintKinds(kCpu, kGpu);
+            else if (moved) b->repaintKinds(kNet, kNet);
+        }
+    } else if (what == newsTrack) {
+        song = liveTrack();
+        relayoutAll();
+    } else if (what == newsWave) {
+        liveWave(levels);
+        for (auto& b : bars) b->showWave();
+    }
+}
+// Starts the small process that reads the weather when the last reading is old, and sets the time to look again.
+static void checkWeather(bool retryNow) {
+    KillTimer(mainWindow, tWeather);
+    if (!cfg.weather || cfg.city.empty()) return;
+    long long age = (long long)time(nullptr) - weather.time, keep = (long long)(cfg.weatherMinutes * 60);
+    bool same = weather.city == cfg.city && (weather.noSuchPlace || weather.units == (cfg.fahrenheit ? "F" : "C"));
+    if (same && age >= 0 && age < keep) {
+        weatherRetry = 0;
+        SetTimer(mainWindow, tWeather, (UINT)(keep - age + 5) * 1000, nullptr);
+        return;
+    }
+    if (retryNow) weatherRetry = 0;
+    if (!displayOff && !locked) if (HANDLE p = spawn(exePath(), L"--weather")) CloseHandle(p);
+    // No answer yet, perhaps because there is no internet: wait longer each time, up to half an hour.
+    weatherRetry = std::min(30u, std::max(1u, weatherRetry * 2));
+    SetTimer(mainWindow, tWeather, weatherRetry * 60000, nullptr);
+}
+static void loadWeather() {
+    Weather w = readWeather();
+    if (w.time == weather.time && w.city == weather.city && w.noSuchPlace == weather.noSuchPlace) return;
+    weather = w;
+    relayoutAll();
+    checkWeather(false);
+}
+static void checkFullscreenAll() { for (auto& b : bars) b->checkFullscreen(); updateLive(); }
+static void updateGifs() { for (auto& b : bars) b->updateGif(); updateLive(); }
 static void rebuildAll(bool pictures) {
     for (auto& b : bars) b->rebuild(pictures);
     titlesDirty = false;
@@ -2111,7 +2525,7 @@ static void graphicsLost() {
     last = now;
     gRT = {};
     for (auto& b : bars) {
-        b->background = b->panelPicture = {};
+        b->background = b->panelPicture = b->cover = b->glow = {};
         b->startFrames.clear();
         for (auto& i : b->items) if (i->kind == kTask) { i->icon = {}; b->loadIcon(*i); }
     }
@@ -2207,6 +2621,16 @@ static void loadSettings(bool first) {
         if (!exists(settingsFile())) writeFile(settingsFile(), text = kDefaultSettings);
         else if (!first) return; // the editor still has it locked: another change notice follows
     }
+    if (first) {
+        // Brings an older settings file up to date, and takes over a city left beside the program in city.txt.
+        std::string full = addMissingSections(text, kDefaultSettings), city;
+        wstring note = exePath();
+        note = note.substr(0, note.size() - baseName(note).size()) + L"city.txt";
+        if (!text.empty() && makeConfig(parseIni(full)).city.empty() && readFile(note, city) && !trim(city).empty() && city.size() < 100) {
+            full = setIniValue(full, "weather", "city", trim(city));
+            if (writeFile(settingsFile(), full)) { text = full; DeleteFileW(note.c_str()); }
+        } else if (!text.empty() && full != text && writeFile(settingsFile(), full)) text = full;
+    }
     Config old = cfg, next = makeConfig(parseIni(text));
     wstring stamp = fileStamp(resolveSettingPath(next.startImage)) + L"|" + fileStamp(resolveSettingPath(next.image));
     if (!first && text == settingsText && stamp == pictureStamp) return;
@@ -2222,6 +2646,9 @@ static void loadSettings(bool first) {
     applyWindowsTaskbar();
     if (old.mainMonitorOnly != cfg.mainMonitorOnly) syncMonitors();
     rebuildAll(true);
+    updateLive();
+    if (old.city != cfg.city || old.weather != cfg.weather || old.fahrenheit != cfg.fahrenheit || old.weatherMinutes != cfg.weatherMinutes)
+        checkWeather(true);
 }
 
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -2262,7 +2689,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case tRefresh: KillTimer(h, tRefresh); refreshAll(); setActive(GetForegroundWindow()); break;
         case tAnim: b->stepAnimation(); break;
         case tTip: b->showTip(); break;
-        case tReload: KillTimer(h, tReload); loadSettings(false); break;
+        case tReload: KillTimer(h, tReload); loadSettings(false); loadWeather(); break;
+        case tWeather: checkWeather(false); break;
         case tFullscreen: KillTimer(h, tFullscreen); checkFullscreenAll(); break;
         case tPins: { // pins changed from a right-click menu
             KillTimer(h, tPins);
@@ -2321,6 +2749,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         b->contextMenu(i, p);
         return 0;
     }
+    case WM_LIVE: onLive(w); return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_APPBAR:
         if (w == ABN_POSCHANGED) { // another bar moved. Only follow if that changes where this one goes.
@@ -2345,7 +2774,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (IsEqualGUID(s->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) displayOff = s->Data[0] == 0;
         }
         if (readBattery()) rebuildAll(false);
-        if (w == PBT_APMRESUMEAUTOMATIC) updateClock(false);
+        if (w == PBT_APMRESUMEAUTOMATIC) {
+            updateClock(false);
+            if (cfg.weather && !cfg.city.empty()) SetTimer(mainWindow, tWeather, 15000, nullptr); // once the network is back
+        }
         updateGifs();
         return TRUE;
     case WM_WTSSESSION_CHANGE:
@@ -2413,6 +2845,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         auto n = [&](int k) { return (LONG)_wtoi(args[k].c_str()); };
         return runTray({n(2), n(3), n(4), n(5)}, n(6) != 0);
     }
+    if (cmd == L"--weather") return runWeather();
+    if (cmd == L"--city") return runCityDialog();
     if (cmd == L"--measure") return runMeasure(_wtoi(arg.c_str()));
 
     CreateMutexW(nullptr, FALSE, L"Local\\FloatBar.Instance");
@@ -2448,6 +2882,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (guard) CloseHandle(guard); else cfg.hideWindows = false;
 
     readBattery();
+    weather = readWeather();
     if (!syncMonitors()) return 1;
     updateClock(true);
     relayoutAll(); // now that the clock has a width
@@ -2466,7 +2901,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     RegisterPowerSettingNotification(mainWindow, &kPowerSaving, DEVICE_NOTIFY_WINDOW_HANDLE);
     WTSRegisterSessionNotification(mainWindow, NOTIFY_FOR_THIS_SESSION);
     setActive(GetForegroundWindow());
+    liveStart(mainWindow, WM_LIVE);
     updateGifs();
+    checkWeather(true);
     if (exists(menuExe()) && !FindWindowW(L"FloatMenu.Window", nullptr))
         if (HANDLE p = spawn(menuExe(), L"--background")) CloseHandle(p);
 
@@ -2498,7 +2935,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         }
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) { bars.clear(); return (int)msg.wParam; }
+            if (msg.message == WM_QUIT) {
+                bars.clear();
+                if (!liveStop()) TerminateProcess(GetCurrentProcess(), (UINT)msg.wParam); // a player is not answering
+                return (int)msg.wParam;
+            }
             DispatchMessageW(&msg);
         }
     }
