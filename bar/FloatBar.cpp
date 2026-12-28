@@ -254,20 +254,38 @@ static void setStartsAtSignIn(bool on) {
 
 // ---------------------------------------------------------------- picture chooser (runs as its own short-lived process)
 
-// Two different pictures can share a name. A new name also tells the bar that the setting changed.
-static wstring freeName(const wstring& dir, const wstring& file) {
-    wstring name = baseName(file), stem = name, ext;
-    size_t dot = name.find_last_of(L'.');
-    if (dot != wstring::npos) { stem = name.substr(0, dot); ext = name.substr(dot); }
-    WIN32_FILE_ATTRIBUTE_DATA a = {}, b = {};
-    GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &a);
-    for (int n = 2; GetFileAttributesExW((dir + L"\\" + name).c_str(), GetFileExInfoStandard, &b); n++) {
-        if (a.nFileSizeLow == b.nFileSizeLow && !CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime)) break; // same picture
-        name = stem + L" (" + std::to_wstring(n) + L")" + ext;
-    }
-    return name;
+// Size and date of a file, to notice when a picture is replaced under the same name.
+static wstring fileStamp(const wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return L"-";
+    return std::to_wstring(a.nFileSizeLow) + L"." + std::to_wstring(a.ftLastWriteTime.dwHighDateTime) + L"." +
+           std::to_wstring(a.ftLastWriteTime.dwLowDateTime);
 }
-static int runPicker(const wstring& what) {
+
+// Keeps one copy per use, images\start-button.* or images\taskbar-background.*, and replaces it each time.
+// Only files with those two names are ever removed, so the chosen original and anything else in the folder stay.
+static bool usePicture(const wstring& file, bool start) {
+    wstring dir = settingsDir() + L"\\images", stem = start ? L"start-button" : L"taskbar-background";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    wstring from = baseName(file), ext;
+    size_t dot = from.find_last_of(L'.');
+    if (dot != wstring::npos) ext = lowerW(from.substr(dot));
+    wstring name = stem + ext, dest = dir + L"\\" + name, part = dir + L"\\" + stem + L".new";
+    if (lstrcmpiW(file.c_str(), dest.c_str())) {
+        // Copy under another name first, so a failed copy leaves the current picture alone.
+        if (!CopyFileW(file.c_str(), part.c_str(), FALSE)) { DeleteFileW(part.c_str()); return false; }
+        SetFileAttributesW(part.c_str(), FILE_ATTRIBUTE_NORMAL); // a read-only original would block the next replacement
+        if (!MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(part.c_str()); return false; }
+    }
+    if (!changeSetting(start ? "start" : "bar", "image", L"images\\" + name)) return false;
+    WIN32_FIND_DATAW f; // the previous one, if it was another type
+    HANDLE h = FindFirstFileW((dir + L"\\" + stem + L".*").c_str(), &f);
+    for (BOOL ok = h != INVALID_HANDLE_VALUE; ok; ok = FindNextFileW(h, &f))
+        if (lstrcmpiW(f.cFileName, name.c_str())) DeleteFileW((dir + L"\\" + f.cFileName).c_str());
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    return true;
+}
+static int runPicker(const wstring& what, const wstring& given) {
     bool start = what == L"start";
     wchar_t file[2048] = L"";
     OPENFILENAMEW o = {sizeof o};
@@ -276,17 +294,9 @@ static int runPicker(const wstring& what) {
     o.nMaxFile = ARRAYSIZE(file);
     o.lpstrTitle = start ? L"Choose a start button picture or animated GIF" : L"Choose a taskbar background";
     o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-    if (!GetOpenFileNameW(&o)) return 0;
-    wstring dir = settingsDir() + L"\\images";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    wstring name = freeName(dir, file), dest = dir + L"\\" + name;
-    // Copy it, so the bar keeps working if the original is moved or deleted.
-    if (lstrcmpiW(file, dest.c_str()) && !CopyFileW(file, dest.c_str(), FALSE)) {
-        MessageBoxW(nullptr, L"The picture could not be copied to the settings folder.", L"FloatBar", MB_ICONWARNING);
-        return 1;
-    }
-    if (!changeSetting(start ? "start" : "bar", "image", L"images\\" + name)) {
-        MessageBoxW(nullptr, L"settings.ini could not be saved.", L"FloatBar", MB_ICONWARNING);
+    if (given.empty() && !GetOpenFileNameW(&o)) return 0;
+    if (!usePicture(given.empty() ? wstring(file) : given, start)) {
+        MessageBoxW(nullptr, L"The picture could not be saved in FloatBar's settings folder.", L"FloatBar", MB_ICONWARNING);
         return 1;
     }
     return 0;
@@ -616,6 +626,7 @@ static const UINT WM_APPBAR = WM_APP + 1;
 static UINT mShellHook, mTaskbarCreated, mMenuToggle, mMenuState;
 static Config cfg;
 static std::string settingsText;
+static wstring pictureStamp; // the two pictures as they were when last loaded
 static HWND mainWindow;   // the bar on the main monitor. It also looks after the timers and events all bars share.
 static HWND activeWindow; // the app being used
 static bool winBarHidden, peeking, displayOff, locked, batterySaver, titlesDirty;
@@ -1061,7 +1072,7 @@ struct MonitorBar {
     }
     void loadPictures() {
         startFrame = 0;
-        wstring key = resolveSettingPath(cfg.startImage) + L"|" + std::to_wstring(S * cfg.startSize) + L"|" + std::to_wstring(cfg.gifFps);
+        wstring key = resolveSettingPath(cfg.startImage) + L"|" + pictureStamp + L"|" + std::to_wstring(S * cfg.startSize) + L"|" + std::to_wstring(cfg.gifFps);
         if (key == startKey && !startFrames.empty()) return;
         startFrames.clear();
         startKey = key;
@@ -1617,10 +1628,12 @@ static void loadSettings(bool first) {
         if (!exists(settingsFile())) writeFile(settingsFile(), text = kDefaultSettings);
         else if (!first) return; // the editor still has it locked: another change notice follows
     }
-    if (!first && text == settingsText) return;
+    Config old = cfg, next = makeConfig(parseIni(text));
+    wstring stamp = fileStamp(resolveSettingPath(next.startImage)) + L"|" + fileStamp(resolveSettingPath(next.image));
+    if (!first && text == settingsText && stamp == pictureStamp) return;
     settingsText = text;
-    Config old = cfg;
-    cfg = makeConfig(parseIni(text));
+    pictureStamp = stamp;
+    cfg = next;
     if (first) return;
     if (old.iconSize != cfg.iconSize)
         for (auto& b : bars) for (auto& i : b->items) if (i->kind == kTask) { i->icon = {}; b->loadIcon(*i); }
@@ -1760,7 +1773,7 @@ static void darkMenus() { // undocumented but long-standing; without it the righ
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    wstring cmd = argc > 1 ? argv[1] : L"", arg = argc > 2 ? argv[2] : L"";
+    wstring cmd = argc > 1 ? argv[1] : L"", arg = argc > 2 ? argv[2] : L"", file = argc > 3 ? argv[3] : L"";
     LocalFree(argv);
     // Windows will not delete a folder that is any program's current folder, and apps started from the bar inherit ours.
     // Without this, an app opened from the bar would keep the FloatBar folder locked long after FloatBar has quit.
@@ -1780,7 +1793,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         restoreWindowsTaskbar();
         return 0;
     }
-    if (cmd == L"--pick") return runPicker(arg);
+    if (cmd == L"--pick") return runPicker(arg, file);
     if (cmd == L"--measure") return runMeasure(_wtoi(arg.c_str()));
 
     CreateMutexW(nullptr, FALSE, L"Local\\FloatBar.Instance");

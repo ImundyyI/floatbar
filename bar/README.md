@@ -1,6 +1,6 @@
 # FloatBar
 
-A floating, KDE Plasma-style taskbar for Windows 11. Version 0.3, not yet tested by its author on Windows 11 (see "What was tested").
+A floating, KDE Plasma-style taskbar for Windows 11. Version 0.4, not yet tested by its author on Windows 11 (see "What was tested").
 
 ## Try it
 1. Unzip to a folder you will keep, such as `C:\Tools\FloatBar`.
@@ -15,7 +15,8 @@ Windows' own "auto-hide taskbar" setting so the space is freed. Both are put bac
 ## Make it yours
 Everything is in one file, `settings.ini`: right-click the bar, then **Edit settings**. Saving applies it at once.
 
-- **Start button**: right-click, then "Choose start button picture or GIF". The file is copied to the settings folder.
+- **Start button**: right-click, then "Choose start button picture or GIF". The file is copied to the
+  settings folder, replacing the one chosen before, so only one is kept for the button and one for the background.
   With a Nerd Font installed, `glyph = F303` in `[start]` shows a symbol instead (Arch in this case).
 - **Background**: right-click, then "Choose background picture". `image_dim` controls how readable the text stays.
 - **Dock look**: `width = fit`. **Top panel**: `position = top`. **Centred apps**: `align = center`.
