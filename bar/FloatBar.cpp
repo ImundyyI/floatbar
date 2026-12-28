@@ -147,6 +147,17 @@ static void showWindowsTaskbars(bool show) {
         for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, cls, nullptr));)
             if (!!IsWindowVisible(h) != show) ShowWindowAsync(h, show ? SW_SHOWNA : SW_HIDE);
 }
+// Makes the main Windows taskbar fully see-through, and transparent to clicks, while it still counts as shown.
+static void ghostWindowsTaskbar(bool on) {
+    HWND h = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!h) return;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!(ex & WS_EX_LAYERED)) {
+        if (!on) return; // never made see-through
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+    }
+    SetLayeredWindowAttributes(h, 0, on ? 0 : 255, LWA_ALPHA);
+}
 static bool savedTaskbarState(DWORD& v) {
     DWORD cb = sizeof v;
     return RegGetValueW(HKEY_CURRENT_USER, kRegKey, kRegState, RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS;
@@ -176,6 +187,7 @@ static void restoreWindowsTaskbar() {
         setTaskbarState(saved);
         RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kRegState);
     }
+    ghostWindowsTaskbar(false);
     showWindowsTaskbars(true);
 }
 
@@ -314,10 +326,21 @@ static HANDLE spawn(const wstring& exe, const wstring& args) {
 
 // ---------------------------------------------------------------- the hidden tray icons popup (its own short-lived process)
 //
-// The popup belongs to Explorer and has no official way in, so this presses the arrow on the hidden Windows taskbar
-// through UI Automation, the interface screen readers use. If that does not work, it tries the keyboard way, Win+B then
-// Enter. It runs as its own process so that UI Automation is not kept in memory by the bar.
+// The popup belongs to Explorer and has no official way in, so this presses the arrow on the Windows taskbar through
+// UI Automation, the interface screen readers use. Two things about Windows 11 shape how:
+//  - the arrow can only be pressed while the taskbar is up, not while it is hidden or tucked away by auto-hide
+//  - the popup closes when the taskbar goes away
+// So the taskbar is made see-through, brought up, and kept that way until the popup closes.
+// This runs as its own process so that UI Automation is not kept in memory by the bar.
 
+static wstring trayLog; // what happened, written to the temporary folder in case it has to be looked into
+static void trayNote(const wstring& s) { trayLog += std::to_wstring(GetTickCount64() % 1000000) + L"  " + s + L"\r\n"; }
+static int trayDone(int code) {
+    trayNote(L"result " + std::to_wstring(code));
+    wchar_t dir[MAX_PATH + 1] = L"";
+    if (GetTempPathW(ARRAYSIZE(dir), dir)) writeFile(wstring(dir) + L"FloatBar-tray.txt", utf8(trayLog));
+    return code;
+}
 static HWND trayPopup() {
     HWND h = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
     DWORD cloaked = 0;
@@ -364,6 +387,7 @@ static bool pressTrayArrow() {
         if (tray && named) break;
     }
     if (!arrow) return false;
+    trayNote(L"found the arrow among " + std::to_wstring(n) + L" buttons");
     Com<IUIAutomationInvokePattern> press;
     if (SUCCEEDED(arrow->GetCurrentPatternAs(UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern), (void**)press.put())) && press)
         return SUCCEEDED(press->Invoke());
@@ -379,7 +403,7 @@ static void placeTrayPopup(HWND h, const RECT& button) {
     MONITORINFO mi = {sizeof mi};
     GetMonitorInfoW(MonitorFromRect(&button, MONITOR_DEFAULTTONEAREST), &mi);
     const RECT& m = mi.rcMonitor;
-    for (int again = 0; again < 3; again++) { // it may still be growing, or change size on a monitor with other scaling
+    for (int again = 0; again < 3 && trayPopup(); again++) { // it may still be growing, or change size on a monitor with other scaling
         RECT r;
         if (!GetWindowRect(h, &r)) return;
         int w = r.right - r.left, ht = r.bottom - r.top, gap = 8;
@@ -389,58 +413,75 @@ static void placeTrayPopup(HWND h, const RECT& button) {
         Sleep(60);
     }
 }
+// Tries to press the arrow until it is there to be pressed, then waits for the popup.
+static HWND openTrayPopup(int ms) {
+    for (ULONGLONG end = GetTickCount64() + ms; GetTickCount64() < end; Sleep(40)) {
+        if (HWND h = trayPopup()) return h;
+        if (pressTrayArrow()) return waitForTrayPopup(700);
+    }
+    return trayPopup();
+}
+static HWND bringUpAndOpen(HWND taskbar) {
+    SetForegroundWindow(taskbar); // auto-hide keeps the taskbar up while it has the keyboard
+    trayNote(GetForegroundWindow() == taskbar ? L"taskbar has the keyboard" : L"taskbar did not take the keyboard");
+    if (HWND h = openTrayPopup(500)) return h;
+    tapKeys({VK_LWIN, 'B'}); // Windows' own shortcut to the arrow
+    for (int t = 0; t < 400 && !isWindowsTaskbar(GetForegroundWindow()); t += 20) Sleep(20);
+    trayNote(isWindowsTaskbar(GetForegroundWindow()) ? L"Win+B reached the taskbar" : L"Win+B did not reach the taskbar");
+    if (HWND h = openTrayPopup(500)) return h;
+    // Enter is only sent if the taskbar really has the keyboard, so it can never land in another app.
+    if (!isWindowsTaskbar(GetForegroundWindow())) return nullptr;
+    trayNote(L"trying Enter");
+    tapKeys({VK_RETURN});
+    return waitForTrayPopup(700);
+}
 // Exit code: 0 = the popup was opened or closed, 1 = Windows did not cooperate.
 static int runTray(const RECT& button, bool hidden) {
     static volatile bool opened = false;
     HANDLE limit = CreateThread(nullptr, 0, [](void*) -> DWORD { // never leave the bar waiting if Explorer hangs
-        Sleep(6000);
-        if (!opened) ExitProcess(1);
+        Sleep(8000);
+        if (!opened) ExitProcess(1); // the bar makes the taskbar solid again
         return 0;
     }, nullptr, 0, nullptr);
     if (limit) CloseHandle(limit);
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (HWND open = trayPopup()) { // a second click closes it
-        auto closed = [] { for (int t = 0; t < 10 && trayPopup(); t++) Sleep(20); return !trayPopup(); };
+        auto closed = [] { for (int t = 0; t < 15 && trayPopup(); t++) Sleep(20); return !trayPopup(); };
         SetForegroundWindow(open);
         if (GetForegroundWindow() == open) { tapKeys({VK_ESCAPE}); if (closed()) return 0; }
-        if (pressTrayArrow() && closed()) return 0;
-        if (hidden) {
-            showWindowsTaskbars(true);
-            Sleep(120);
-            if (trayPopup()) pressTrayArrow();
-            showWindowsTaskbars(false);
-        }
+        if (pressTrayArrow()) closed();
         return 0;
     }
-    HWND popup = pressTrayArrow() ? waitForTrayPopup(400) : nullptr;
-    if (!popup && hidden) { // the hidden taskbar did not respond: bring it back, still tucked away by auto-hide
-        showWindowsTaskbars(true);
-        Sleep(120);
-        popup = pressTrayArrow() ? waitForTrayPopup(500) : nullptr;
-    }
-    if (!popup) {
-        tapKeys({VK_LWIN, 'B'});
-        Sleep(200);
-        // Enter is only sent if the taskbar really has the keyboard, so it can never land in another app.
-        if (isWindowsTaskbar(GetForegroundWindow())) { tapKeys({VK_RETURN}); popup = waitForTrayPopup(600); }
-    }
-    if (!popup) return 1;
-    opened = true;
-    SetForegroundWindow(popup); // so that clicking elsewhere closes it
-    placeTrayPopup(popup, button);
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!taskbar) return trayDone(1);
     if (hidden) {
-        showWindowsTaskbars(false);
-        Sleep(150);
-        if (!trayPopup()) { // hiding the taskbar took the popup with it: keep the taskbar until the popup is done
-            showWindowsTaskbars(true);
-            Sleep(120);
-            if (!pressTrayArrow() || !(popup = waitForTrayPopup(500))) return 1;
-            SetForegroundWindow(popup);
-            placeTrayPopup(popup, button);
-            while (trayPopup()) Sleep(200);
-        }
+        ghostWindowsTaskbar(true);
+        ShowWindowAsync(taskbar, SW_SHOWNA);
+        for (int t = 0; t < 300 && !IsWindowVisible(taskbar); t += 10) Sleep(10);
     }
-    return 0;
+    HWND popup = nullptr;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        popup = hidden ? bringUpAndOpen(taskbar) : openTrayPopup(500);
+        if (!popup && !hidden) popup = bringUpAndOpen(taskbar);
+        if (!popup) break;
+        trayNote(L"popup is open");
+        opened = true;
+        if (!attempt) placeTrayPopup(popup, button); // if moving it makes it close, the second time it stays where it is
+        Sleep(250);
+        if (trayPopup()) break;
+        trayNote(L"popup closed by itself");
+        popup = nullptr;
+        opened = false;
+    }
+    if (hidden) { // the taskbar has to stay until the popup is done
+        for (int gone = 0; popup && gone < 2; Sleep(60)) gone = trayPopup() ? 0 : gone + 1;
+        DWORD saved;
+        if (savedTaskbarState(saved)) ShowWindowAsync(taskbar, SW_HIDE); // unless FloatBar has quit in the meantime
+        else trayNote(L"FloatBar no longer hides the taskbar");
+        for (int t = 0; t < 500 && IsWindowVisible(taskbar); t += 10) Sleep(10);
+        ghostWindowsTaskbar(false);
+    }
+    return trayDone(popup ? 0 : 1);
 }
 
 // ---------------------------------------------------------------- measuring CPU and RAM (also its own process)
@@ -2446,11 +2487,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             GetExitCodeProcess(trayHelper, &failed);
             CloseHandle(trayHelper);
             trayHelper = nullptr;
+            if (winBarHidden) showWindowsTaskbars(false);
+            if (failed) ghostWindowsTaskbar(false); // in case it was stopped half-way
             if (failed && cfg.hideWindows) { // show the whole Windows taskbar instead
                 peeking = true;
                 applyWindowsTaskbar();
                 replaceAll();
-            } else if (winBarHidden) showWindowsTaskbars(false);
+            }
             continue;
         }
         MSG msg;
