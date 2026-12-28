@@ -59,7 +59,7 @@ date = ddd d MMM
 ; and drag to reorder.
 ; You can also type program names or full paths here.
 pinned = explorer.exe
-; Shows the Windows taskbar for a moment, to reach tray icons
+; An arrow that opens the hidden tray icons, such as Steam and Discord
 tray_button = true
 ; Sound, network and brightness
 quick_settings_button = true

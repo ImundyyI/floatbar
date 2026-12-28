@@ -20,6 +20,7 @@
 #include <shellapi.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <uiautomationclient.h>
 #include <shlobj.h>
 #include <knownfolders.h>
 #include <propsys.h>
@@ -309,6 +310,137 @@ static HANDLE spawn(const wstring& exe, const wstring& args) {
     if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return nullptr;
     CloseHandle(pi.hThread);
     return pi.hProcess;
+}
+
+// ---------------------------------------------------------------- the hidden tray icons popup (its own short-lived process)
+//
+// The popup belongs to Explorer and has no official way in, so this presses the arrow on the hidden Windows taskbar
+// through UI Automation, the interface screen readers use. If that does not work, it tries the keyboard way, Win+B then
+// Enter. It runs as its own process so that UI Automation is not kept in memory by the bar.
+
+static HWND trayPopup() {
+    HWND h = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    DWORD cloaked = 0;
+    RECT r;
+    if (!h || !IsWindowVisible(h) || !GetWindowRect(h, &r) || IsRectEmpty(&r)) return nullptr;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) return nullptr;
+    return h;
+}
+static HWND waitForTrayPopup(int ms) {
+    for (int t = 0; t < ms; t += 20) {
+        if (HWND h = trayPopup()) return h;
+        Sleep(20);
+    }
+    return trayPopup();
+}
+static bool pressTrayArrow() {
+    HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    Com<IUIAutomation> ui;
+    if (!bar || FAILED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), (void**)ui.put())))
+        return false;
+    Com<IUIAutomationElement> root, arrow;
+    Com<IUIAutomationCondition> byClass;
+    Com<IUIAutomationElementArray> found;
+    VARIANT v;
+    v.vt = VT_BSTR;
+    v.bstrVal = SysAllocString(L"SystemTray.NormalButton");
+    HRESULT hr = ui->ElementFromHandle(bar, root.put());
+    if (SUCCEEDED(hr)) hr = ui->CreatePropertyCondition(UIA_ClassNamePropertyId, v, byClass.put());
+    VariantClear(&v);
+    if (FAILED(hr) || !root || !byClass || FAILED(root->FindAll(TreeScope_Descendants, byClass, found.put())) || !found) return false;
+    int n = 0;
+    found->get_Length(&n);
+    for (int i = 0; i < n; i++) {
+        Com<IUIAutomationElement> e;
+        BSTR id = nullptr, name = nullptr;
+        if (FAILED(found->GetElement(i, e.put())) || !e) continue;
+        e->get_CurrentAutomationId(&id);
+        e->get_CurrentName(&name);
+        bool tray = id && !wcscmp(id, L"SystemTrayIcon"), named = name && lowerW(name).find(L"hidden") != wstring::npos;
+        SysFreeString(id);
+        SysFreeString(name);
+        // In English it is called "Show Hidden Icons". In other languages it is the first of these buttons.
+        if (tray && (named || !arrow)) arrow = e;
+        if (tray && named) break;
+    }
+    if (!arrow) return false;
+    Com<IUIAutomationInvokePattern> press;
+    if (SUCCEEDED(arrow->GetCurrentPatternAs(UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern), (void**)press.put())) && press)
+        return SUCCEEDED(press->Invoke());
+    Com<IUIAutomationTogglePattern> toggle;
+    if (SUCCEEDED(arrow->GetCurrentPatternAs(UIA_TogglePatternId, __uuidof(IUIAutomationTogglePattern), (void**)toggle.put())) && toggle)
+        return SUCCEEDED(toggle->Toggle());
+    return false;
+}
+static void tapKeys(std::initializer_list<WORD> keys);
+
+// Puts the popup beside the button that was clicked, on that button's monitor.
+static void placeTrayPopup(HWND h, const RECT& button) {
+    MONITORINFO mi = {sizeof mi};
+    GetMonitorInfoW(MonitorFromRect(&button, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT& m = mi.rcMonitor;
+    for (int again = 0; again < 3; again++) { // it may still be growing, or change size on a monitor with other scaling
+        RECT r;
+        if (!GetWindowRect(h, &r)) return;
+        int w = r.right - r.left, ht = r.bottom - r.top, gap = 8;
+        int x = std::max((int)m.left + gap, std::min((int)(button.left + button.right - w) / 2, (int)m.right - w - gap));
+        int y = button.top - m.top > m.bottom - button.bottom ? button.top - ht - gap : button.bottom + gap;
+        SetWindowPos(h, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        Sleep(60);
+    }
+}
+// Exit code: 0 = the popup was opened or closed, 1 = Windows did not cooperate.
+static int runTray(const RECT& button, bool hidden) {
+    static volatile bool opened = false;
+    HANDLE limit = CreateThread(nullptr, 0, [](void*) -> DWORD { // never leave the bar waiting if Explorer hangs
+        Sleep(6000);
+        if (!opened) ExitProcess(1);
+        return 0;
+    }, nullptr, 0, nullptr);
+    if (limit) CloseHandle(limit);
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (HWND open = trayPopup()) { // a second click closes it
+        auto closed = [] { for (int t = 0; t < 10 && trayPopup(); t++) Sleep(20); return !trayPopup(); };
+        SetForegroundWindow(open);
+        if (GetForegroundWindow() == open) { tapKeys({VK_ESCAPE}); if (closed()) return 0; }
+        if (pressTrayArrow() && closed()) return 0;
+        if (hidden) {
+            showWindowsTaskbars(true);
+            Sleep(120);
+            if (trayPopup()) pressTrayArrow();
+            showWindowsTaskbars(false);
+        }
+        return 0;
+    }
+    HWND popup = pressTrayArrow() ? waitForTrayPopup(400) : nullptr;
+    if (!popup && hidden) { // the hidden taskbar did not respond: bring it back, still tucked away by auto-hide
+        showWindowsTaskbars(true);
+        Sleep(120);
+        popup = pressTrayArrow() ? waitForTrayPopup(500) : nullptr;
+    }
+    if (!popup) {
+        tapKeys({VK_LWIN, 'B'});
+        Sleep(200);
+        // Enter is only sent if the taskbar really has the keyboard, so it can never land in another app.
+        if (isWindowsTaskbar(GetForegroundWindow())) { tapKeys({VK_RETURN}); popup = waitForTrayPopup(600); }
+    }
+    if (!popup) return 1;
+    opened = true;
+    SetForegroundWindow(popup); // so that clicking elsewhere closes it
+    placeTrayPopup(popup, button);
+    if (hidden) {
+        showWindowsTaskbars(false);
+        Sleep(150);
+        if (!trayPopup()) { // hiding the taskbar took the popup with it: keep the taskbar until the popup is done
+            showWindowsTaskbars(true);
+            Sleep(120);
+            if (!pressTrayArrow() || !(popup = waitForTrayPopup(500))) return 1;
+            SetForegroundWindow(popup);
+            placeTrayPopup(popup, button);
+            while (trayPopup()) Sleep(200);
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- measuring CPU and RAM (also its own process)
@@ -635,6 +767,8 @@ static HWND activeWindow; // the app being used
 static std::vector<HWND> windowOrder; // the order of open windows, shared by all bars and changed by dragging
 static bool winBarHidden, peeking, displayOff, locked, batterySaver, titlesDirty, refreshWaiting;
 static HWINEVENTHOOK trayHook;
+static bool trayWasOpen;  // whether that popup was open when the mouse button went down
+static HANDLE trayHelper; // while set, the tray popup is being opened and the Windows taskbar may show itself
 static wstring clockText, dateText;
 static int batteryPercent = -1;
 static bool charging;
@@ -1728,7 +1862,7 @@ struct MonitorBar {
             if (hovered->hwnd) hovered->title = windowTitle(hovered->hwnd);
             s = hovered->title;
             break;
-        case kTray: s = peeking ? L"Hide the Windows taskbar" : L"Tray icons (shows the Windows taskbar)"; break;
+        case kTray: s = peeking ? L"Hide the Windows taskbar" : L"Hidden tray icons"; break;
         case kQuick: s = L"Quick settings"; break;
         case kBattery: s = batteryLabel() + (charging ? L", plugged in" : L", on battery"); break;
         case kClock: s = formatTime("dddd d MMMM yyyy", true); break;
@@ -1753,6 +1887,18 @@ struct MonitorBar {
         });
         SetWindowPos(tip.hwnd, HWND_TOPMOST, tip.x, tip.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         tipVisible = true;
+    }
+    void openTray(const Item& i) {
+        bool open = trayPopup() != nullptr;
+        if (trayWasOpen && !open) return; // the click itself has already closed it
+        if (trayHelper && !open) return;  // still opening
+        AllowSetForegroundWindow(ASFW_ANY);
+        std::wstring a = L"--tray";
+        for (int v : {bar.x + (int)i.r.left, bar.y + (int)panel.top, bar.x + (int)i.r.right, bar.y + (int)panel.bottom, (int)winBarHidden})
+            a += L" " + std::to_wstring(v);
+        HANDLE helper = spawn(exePath(), a);
+        if (!trayHelper) trayHelper = helper;
+        else if (helper) CloseHandle(helper); // the first one is waiting for the popup to close, which this one does
     }
     void openStart(const Item& i) {
         int l = bar.x + (int)i.r.left, t = bar.y + (int)panel.top, r = bar.x + (int)i.r.right, b = bar.y + (int)panel.bottom;
@@ -1781,7 +1927,10 @@ struct MonitorBar {
         switch (i.kind) {
         case kStart: openStart(i); break;
         case kTask: clickTask(i); refreshSoon(150); break;
-        case kTray: peeking = !peeking; applyWindowsTaskbar(); replaceAll(); break;
+        case kTray:
+            if (peeking) { peeking = false; applyWindowsTaskbar(); replaceAll(); }
+            else openTray(i);
+            break;
         case kQuick: case kBattery: tapKeys({VK_LWIN, 'A'}); break;
         case kClock: tapKeys({VK_LWIN, 'N'}); break;
         }
@@ -1999,7 +2148,7 @@ static void setActive(HWND h) {
 static void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG obj, LONG child, DWORD, DWORD) {
     if (obj != OBJID_WINDOW || child || !h) return;
     if (event == EVENT_SYSTEM_FOREGROUND) setActive(h);
-    else if (event == EVENT_OBJECT_SHOW) { if (winBarHidden && isWindowsTaskbar(h)) ShowWindowAsync(h, SW_HIDE); }
+    else if (event == EVENT_OBJECT_SHOW) { if (winBarHidden && !trayHelper && isWindowsTaskbar(h)) ShowWindowAsync(h, SW_HIDE); }
     else if (event == EVENT_SYSTEM_MOVESIZEEND) { if (cfg.ownWindowsOnly) refreshSoon(); }
     else if (GetAncestor(h, GA_ROOT) == h) refreshSoon();
 }
@@ -2100,6 +2249,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSELEAVE: if (!b->dragged) b->setHovered(nullptr); return 0;
     case WM_LBUTTONDOWN:
         b->hideTip();
+        trayWasOpen = trayPopup() != nullptr;
         b->pressed = b->itemAt(GET_X_LPARAM(l));
         b->pressX = GET_X_LPARAM(l);
         SetCapture(h); // so that a drag goes on when the mouse strays off the bar
@@ -2197,6 +2347,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring cmd = argc > 1 ? argv[1] : L"", arg = argc > 2 ? argv[2] : L"", file = argc > 3 ? argv[3] : L"";
+    std::vector<wstring> args(argv, argv + argc);
     LocalFree(argv);
     // Windows will not delete a folder that is any program's current folder, and apps started from the bar inherit ours.
     // Without this, an app opened from the bar would keep the FloatBar folder locked long after FloatBar has quit.
@@ -2217,6 +2368,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         return 0;
     }
     if (cmd == L"--pick") return runPicker(arg, file);
+    if (cmd == L"--tray" && args.size() >= 7) {
+        auto n = [&](int k) { return (LONG)_wtoi(args[k].c_str()); };
+        return runTray({n(2), n(3), n(4), n(5)}, n(6) != 0);
+    }
     if (cmd == L"--measure") return runMeasure(_wtoi(arg.c_str()));
 
     CreateMutexW(nullptr, FALSE, L"Local\\FloatBar.Instance");
@@ -2276,10 +2431,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     bool watching = watch != INVALID_HANDLE_VALUE;
     for (;;) {
-        DWORD r = MsgWaitForMultipleObjects(watching ? 1 : 0, &watch, FALSE, INFINITE, QS_ALLINPUT);
-        if (watching && r == WAIT_OBJECT_0) {
+        HANDLE waits[2];
+        DWORD n = 0;
+        if (watching) waits[n++] = watch;
+        if (trayHelper) waits[n++] = trayHelper;
+        DWORD r = MsgWaitForMultipleObjects(n, waits, FALSE, INFINITE, QS_ALLINPUT);
+        if (r < WAIT_OBJECT_0 + n && waits[r] == watch) {
             FindNextChangeNotification(watch);
             SetTimer(mainWindow, tReload, 150, nullptr); // editors save in several steps
+            continue;
+        }
+        if (r < WAIT_OBJECT_0 + n) { // the tray popup was opened, or could not be
+            DWORD failed = 1;
+            GetExitCodeProcess(trayHelper, &failed);
+            CloseHandle(trayHelper);
+            trayHelper = nullptr;
+            if (failed && cfg.hideWindows) { // show the whole Windows taskbar instead
+                peeking = true;
+                applyWindowsTaskbar();
+                replaceAll();
+            } else if (winBarHidden) showWindowsTaskbars(false);
             continue;
         }
         MSG msg;

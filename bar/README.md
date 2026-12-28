@@ -1,6 +1,6 @@
 # FloatBar
 
-A floating, KDE Plasma-style taskbar for Windows 11. Version 0.6, not yet tested by its author on Windows 11 (see "What was tested").
+A floating, KDE Plasma-style taskbar for Windows 11. Version 0.7, not yet tested by its author on Windows 11 (see "What was tested").
 
 ## Try it
 1. Unzip to a folder you will keep, such as `C:\Tools\FloatBar`.
@@ -76,11 +76,14 @@ Only Windows 11 can confirm:
 - plugging monitors in and out, and monitors with different scaling
 - pinning Store apps, and matching pinned apps such as Discord to their windows after an update
 - Store app icons, virtual desktops, flashing windows, battery, lock and screen-off pauses
-- the tray, quick settings and calendar buttons, the picture chooser, and dark right-click menus
+- the hidden tray icons popup, which Windows offers no official way to open
+- the quick settings and calendar buttons, the picture chooser, and dark right-click menus
 - how it behaves at sign-in and after Explorer restarts
 
 ## Known limits
-- Tray icons are not on the bar. The small arrow shows the Windows taskbar so you can reach them.
+- Tray icons are not on the bar. The small arrow opens Windows' own popup of hidden icons. It cannot show icons that you
+  set to always appear on the Windows taskbar. Turn those off in Settings > Personalisation > Taskbar > Other system tray
+  icons to have them in the popup. If Windows refuses to open the popup, the arrow shows the whole Windows taskbar instead.
 - See-through, but no blur behind the bar.
 - Windows running as administrator can be shown, but may not minimise from the bar.
 - One icon per window; no grouping or thumbnails.
