@@ -1098,12 +1098,14 @@ static void place(const RECT* button) {
     // Never larger than the screen it opens on.
     g_set.width = std::min(g_wantW, (w.right - w.left) / g_scale - 2 * GAP);
     g_set.height = std::min(g_wantH, (w.bottom - w.top) / g_scale - 2 * GAP);
+    // Beside a bar, use the roomier side and shrink to it, so the menu never covers the bar on a short screen.
+    bool beside = have && g_set.position == L"button", down = beside && a.top - w.top < w.bottom - a.bottom;
+    if (beside) g_set.height = std::min(g_set.height, std::max(240.f, (down ? w.bottom - a.bottom : a.top - w.top) / g_scale - 2 * GAP));
     LONG pw = std::lround(g_set.width * g_scale), ph = std::lround(g_set.height * g_scale), gap = std::lround(GAP * g_scale), x, y;
     if (g_set.position == L"center") { x = (w.left + w.right - pw) / 2; y = (w.top + w.bottom - ph) / 2; }
     else if (have) {
         x = a.left;
-        y = a.top - gap - ph;
-        if (y < w.top) y = a.top < (w.top + w.bottom) / 2 ? a.bottom + gap : w.top + gap;  // bar at the top: open downwards
+        y = down ? a.bottom + gap : a.top - gap - ph;
     } else { x = mi.rcWork.left + gap; y = mi.rcWork.bottom - gap - ph; }
     x = std::max(w.left + gap, std::min(x, w.right - gap - pw));
     y = std::max(w.top, std::min(y, w.bottom - ph));
