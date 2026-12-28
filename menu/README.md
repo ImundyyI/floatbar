@@ -24,6 +24,12 @@ The exe is unsigned, so Windows SmartScreen may warn about it. Building it yours
 | Ctrl+P or right-click | Add to or remove from favourites |
 | Esc | Clear the search, then close |
 
+The search box takes the usual Windows text keys: Ctrl+A, C, X, V, Z and Y, Shift with the arrows, Home or End to select,
+and Ctrl with the arrows, Backspace or Delete to work by word. You can also drag, double-click or triple-click to select.
+While it is empty, the arrow keys move through the apps.
+
+Right-click an app for **Pin to taskbar** or **Unpin from taskbar**. This needs FloatBar to be running.
+
 If nothing matches, Enter runs what you typed as a command.
 
 ## Customise
@@ -63,6 +69,8 @@ Tested under Wine 9 on Linux, not on Windows:
 - opening and closing by message (as the bar will) and by hotkey, and the open/closed message back to the bar
 - the Windows key opening and closing the menu, Win+E being left alone, and turning the key off again
 - two monitors, one with negative coordinates: clicks and the Windows key on each, and a bar at the top of a screen
+- search box keys, mouse selection, clipboard and undo
+- pinning messages, with a stand-in for the bar
 - search, launching an app, right-click menu, live settings reload, background image, the second-click power check, `--quit`
 - no CPU time used in 15 seconds open and idle, nor in 15 seconds closed
 
@@ -74,5 +82,5 @@ Not tested, because it needs Windows 11:
 - screens with scaling above 100%, monitors with different scaling, the built-in icon font fallback
 - the MSVC build, and running together with the real FloatBar
 
-Known limits: no blur behind the menu; screen readers cannot read it; the search box edits only at the end; the
+Known limits: no blur behind the menu; screen readers cannot read it; the
 Windows key opens the Windows menu while an administrator window has focus.

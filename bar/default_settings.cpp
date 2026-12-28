@@ -55,7 +55,8 @@ image_dim = 35
 clock = HH:mm
 ; Leave empty for no date
 date = ddd d MMM
-; Apps that stay on the bar, separated by commas. Program names or full paths.
+; Apps that stay on the bar, in this order, separated by commas. Right-click an app to pin or unpin it.
+; You can also type program names or full paths here.
 pinned = explorer.exe
 ; Shows the Windows taskbar for a moment, to reach tray icons
 tray_button = true

@@ -303,6 +303,74 @@ static bool looksLikeUninstaller(const wstring& key) {
            key.find(L" uninstall") != wstring::npos;
 }
 
+// ---------------------------------------------------------------- search box editing
+
+// A one-line text box without any drawing. caret and anchor are positions in s; they differ when text is selected.
+struct TextBox {
+    struct Snap { wstring s; size_t caret, anchor; };
+    static constexpr size_t LIMIT = 200;
+    wstring s;
+    size_t caret = 0, anchor = 0;
+    vector<Snap> undos, redos;
+    bool typing = false;  // the last change was plain typing, so the next letter joins the same undo step
+
+    void reset() { *this = TextBox(); }
+    size_t from() const { return std::min(caret, anchor); }
+    size_t to() const { return std::max(caret, anchor); }
+    bool selected() const { return caret != anchor; }
+    wstring selection() const { return s.substr(from(), to() - from()); }
+
+    size_t left(size_t i) const {  // never stops between the halves of an emoji
+        if (i) i--;
+        return i && IS_LOW_SURROGATE(s[i]) && IS_HIGH_SURROGATE(s[i - 1]) ? i - 1 : i;
+    }
+    size_t right(size_t i) const {
+        if (i < s.size()) i++;
+        return i < s.size() && IS_LOW_SURROGATE(s[i]) && IS_HIGH_SURROGATE(s[i - 1]) ? i + 1 : i;
+    }
+    size_t wordLeft(size_t i) const {
+        while (i && s[i - 1] == L' ') i--;
+        while (i && s[i - 1] != L' ') i--;
+        return i;
+    }
+    size_t wordRight(size_t i) const {
+        while (i < s.size() && s[i] != L' ') i++;
+        while (i < s.size() && s[i] == L' ') i++;
+        return i;
+    }
+    void move(size_t to, bool select) { caret = std::min(to, s.size()); if (!select) anchor = caret; typing = false; }
+    void selectAll() { anchor = 0; caret = s.size(); typing = false; }
+    void selectWord(size_t i) {
+        size_t a = std::min(i, s.size()), b = a;
+        while (a && s[a - 1] != L' ') a--;
+        while (b < s.size() && s[b] != L' ') b++;
+        anchor = a; caret = b; typing = false;
+    }
+    void replace(size_t a, size_t b, const wstring& with, bool typed = false) {
+        wstring in = with.substr(0, LIMIT - std::min(LIMIT, s.size() - (b - a)));
+        if (a == b && in.empty()) return;
+        if (!(typed && typing && a == b)) { undos.push_back({s, caret, anchor}); if (undos.size() > 100) undos.erase(undos.begin()); }
+        redos.clear();
+        s.replace(a, b - a, in);
+        caret = anchor = a + in.size();
+        typing = typed && in != L" ";
+    }
+    void insert(const wstring& t, bool typed = false) { replace(from(), to(), t, typed); }
+    void erase(size_t other) {  // the selection, or everything between the caret and other
+        if (selected()) replace(from(), to(), L""); else replace(std::min(caret, other), std::max(caret, other), L"");
+    }
+    bool step(vector<Snap>& out, vector<Snap>& in) {
+        if (out.empty()) return false;
+        in.push_back({s, caret, anchor});
+        s = out.back().s; caret = out.back().caret; anchor = out.back().anchor;
+        out.pop_back();
+        typing = false;
+        return true;
+    }
+    bool undo() { return step(undos, redos); }
+    bool redo() { return step(redos, undos); }
+};
+
 // ---------------------------------------------------------------- global state
 
 static const UINT WM_APPS = WM_APP + 1, WM_ICON = WM_APP + 2, WM_SCANDONE = WM_APP + 3;
@@ -322,7 +390,8 @@ struct Glyph { wchar_t nerd, fluent; };
 static HWND g_wnd;
 static UINT g_msgToggle, g_msgQuit, g_msgState;
 static Settings g_set;
-static wstring g_hotkeyNote;
+static wstring g_hotkeyNote, g_notice;
+static UINT g_msgPin;
 static vector<App> g_apps;
 static vector<wstring> g_pins;
 static std::map<wstring, int> g_counts;
@@ -340,7 +409,12 @@ static POINT g_pos;               // top-left of the window, shadow included
 static float g_wantW, g_wantH;    // configured size, before fitting it to a screen
 static float g_scale = 1;
 static View g_view;
-static wstring g_query, g_user, g_sub;
+static TextBox g_edit;            // the search box
+static wstring& g_query = g_edit.s;
+static float g_editShift;         // how far long text is scrolled to the left
+static int g_drag;                // selecting with the mouse: 1 by letter, 2 after a double or triple click
+static DWORD g_doubleAt;          // time of the last double click in the box
+static wstring g_user, g_sub;
 static vector<Cell> g_cells;
 static vector<Hot> g_hot;
 static float g_scroll, g_contentH;
@@ -762,9 +836,34 @@ static void drawApp(const App& a, D2D1_RECT_F box) {
 
 static const wchar_t* POWER_NAME[] = {L"Lock", L"Sleep", L"Sign out", L"Restart", L"Shut down"};
 
-static vector<wstring> popupItems(int app) {
-    return {L"Open", L"Run as administrator", pinned(g_apps[app].id) ? L"Remove from favourites" : L"Add to favourites"};
+static D2D1_RECT_F searchBox() { return D2D1::RectF(std::max(270.f, g_set.width * .42f), 24, g_set.width - 20, 64); }
+static D2D1_RECT_F searchText() { D2D1_RECT_F b = searchBox(); return D2D1::RectF(b.left + 38, b.top, b.right - 12, b.bottom); }
+static bool queryLayout(Com<IDWriteTextLayout>& tl) {
+    g_s->normal->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    return SUCCEEDED(g_dw->CreateTextLayout(g_query.c_str(), (UINT32)g_query.size(), g_s->normal.p, 6000, 40, tl.put()));
 }
+static float textX(Com<IDWriteTextLayout>& tl, size_t i) {  // where position i sits, from the start of the text
+    DWRITE_CLUSTER_METRICS m[TextBox::LIMIT];
+    UINT32 n = 0;
+    float x = 0;
+    if (FAILED(tl->GetClusterMetrics(m, (UINT32)TextBox::LIMIT, &n))) return 0;
+    for (UINT32 k = 0, at = 0; k < n && at < i; at += m[k++].length) x += m[k].width;
+    return x;
+}
+static size_t queryPosAt(float x) {  // the position nearest to a mouse x
+    Com<IDWriteTextLayout> tl;
+    if (!g_s || g_query.empty() || !queryLayout(tl)) return 0;
+    x += g_editShift - searchText().left;
+    size_t best = 0;
+    for (size_t i = 0;; i = g_edit.right(i)) {
+        if (std::fabs(textX(tl, i) - x) < std::fabs(textX(tl, best) - x)) best = i;
+        if (i >= g_query.size()) return best;
+    }
+}
+
+enum PopupAction { A_OPEN, A_ADMIN, A_FAVOURITE, A_TASKBAR };
+struct PopupItem { wstring name; Glyph icon; PopupAction action; };
+static vector<PopupItem> g_popupItems;
 
 static void drawContents() {
     auto& S = *g_s;
@@ -794,33 +893,38 @@ static void drawContents() {
     if (gradient(grad, av)) S.rt->DrawEllipse(D2D1::Ellipse({42, 44}, 21, 21), grad.p, 2.5f);
     if (g_iconFont.empty()) text(g_user.substr(0, 1), av, S.big.p, col(g_set.accent), DWRITE_TEXT_ALIGNMENT_CENTER);
     else glyph({0xF007, 0xE77B}, av, col(g_set.accent2));
-    float sx = std::max(270.f, W * .42f);
+    D2D1_RECT_F box = searchBox();
+    float sx = box.left;
     text(g_user, D2D1::RectF(76, 24, sx - 10, 46), S.normal.p, col(g_set.accent));
     text(g_sub, D2D1::RectF(76, 44, sx - 10, 64), S.small_.p, col(g_set.muted));
 
-    D2D1_RECT_F box = D2D1::RectF(sx, 24, W - 20, 64);
     fill(box, 12, col(g_set.surface, .85f));
     if (!g_query.empty() && gradient(grad, box)) S.rt->DrawRoundedRectangle(D2D1::RoundedRect(inset(box, .75f), 12, 12), grad.p, 1.5f);
     else stroke(inset(box, .5f), 12, col(g_set.border));
     text(L"\u276F", D2D1::RectF(box.left + 10, box.top, box.left + 34, box.bottom), S.normal.p, col(g_set.accent2), DWRITE_TEXT_ALIGNMENT_CENTER);
-    D2D1_RECT_F q = D2D1::RectF(box.left + 38, box.top, box.right - 12, box.bottom);
+    D2D1_RECT_F q = searchText();
     float caret = q.left;
+    bool block = true;
     if (g_query.empty()) text(L"search apps", D2D1::RectF(q.left + 12, q.top, q.right, q.bottom), S.normal.p, col(g_set.muted, .75f));
     else {
         Com<IDWriteTextLayout> tl;
-        S.normal->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        if (SUCCEEDED(g_dw->CreateTextLayout(g_query.c_str(), (UINT32)g_query.size(), S.normal.p, 4000, 40, tl.put()))) {
-            DWRITE_TEXT_METRICS m = {};
-            tl->GetMetrics(&m);
-            float shift = std::max(0.f, m.widthIncludingTrailingWhitespace - (q.right - q.left - 12));
+        if (queryLayout(tl)) {
+            float end = textX(tl, g_query.size()), at = textX(tl, g_edit.caret), room = q.right - q.left - 12;
+            g_editShift = std::max(0.f, std::min(g_editShift, end - room));
+            if (at < g_editShift) g_editShift = at;
+            if (at > g_editShift + room) g_editShift = at - room;
             S.rt->PushAxisAlignedClip(q, D2D1_ANTIALIAS_MODE_ALIASED);
+            if (g_edit.selected())
+                fill(D2D1::RectF(q.left + textX(tl, g_edit.from()) - g_editShift, 34, q.left + textX(tl, g_edit.to()) - g_editShift, 54), 3, col(g_set.accent, .38f));
             S.brush->SetColor(col(g_set.text));
-            S.rt->DrawTextLayout({q.left - shift, q.top}, tl.p, S.brush.p);
+            S.rt->DrawTextLayout({q.left - g_editShift, q.top}, tl.p, S.brush.p);
             S.rt->PopAxisAlignedClip();
-            caret = q.left + m.widthIncludingTrailingWhitespace - shift + 1;
+            caret = q.left + at - g_editShift + 1;
+            block = g_edit.caret == g_query.size() && !g_edit.selected();
         }
     }
-    fill(D2D1::RectF(caret, 35, caret + 7, 53), 1.5f, col(g_set.accent, .85f));  // block caret, steady on purpose
+    // A steady caret on purpose: blinking would redraw. A block at the end, a thin bar inside text so it hides nothing.
+    fill(D2D1::RectF(caret - (block ? 0 : 1), 35, caret + (block ? 7 : 1), 53), block ? 1.5f : 0, col(g_set.accent, .85f));
 
     // Left column: views, then places.
     static const wchar_t* views[] = {L"Favourites", L"Frequent", L"All apps"};
@@ -900,7 +1004,7 @@ static void drawContents() {
     hot(gear, K_GEAR, 0);
     static const Glyph pg[] = {{0xF023, 0xE72E}, {0xF186, 0xE708}, {0xF08B, 0xF3B1}, {0xF021, 0xE72C}, {0xF011, 0xE7E8}};
     float px = W - 16 - 5 * 42;
-    wstring note = g_hoverKind == K_GEAR ? L"Edit settings file" : g_hotkeyNote;
+    wstring note = g_hoverKind == K_GEAR ? L"Edit settings file" : !g_notice.empty() ? g_notice : g_hotkeyNote;
     D2D1_COLOR_F noteCol = col(g_set.muted);
     for (int i = 0; i < 5; i++) {
         D2D1_RECT_F r = D2D1::RectF(px + i * 42.f + 4, fy, px + i * 42.f + 42, fy + 38);
@@ -916,19 +1020,18 @@ static void drawContents() {
 
     // Right-click menu, drawn in the theme and kept inside the panel.
     if (g_popupApp >= 0) {
-        auto items = popupItems(g_popupApp);
+        auto& items = g_popupItems;
         float pw = 232, ph = items.size() * 34.f + 12;
         float x = std::min(g_popupAt.x, W - pw - 8), ty = std::min(g_popupAt.y, H - ph - 8);
         D2D1_RECT_F r = D2D1::RectF(x, ty, x + pw, ty + ph);
         fill(r, 12, col(g_set.background));
         fill(r, 12, col(g_set.surface, .6f));
         stroke(inset(r, .5f), 12, col(g_set.border));
-        static const Glyph ig[] = {{0xF04B, 0xE768}, {0xF132, 0xEA18}, {0xF005, 0xE735}};
         for (int i = 0; i < (int)items.size(); i++) {
             D2D1_RECT_F ir = D2D1::RectF(x + 6, ty + 6 + i * 34.f, x + pw - 6, ty + 40 + i * 34.f);
             if (hovering(K_POPUP, i)) fill(ir, 8, col(g_set.accent, .22f));
-            glyph(ig[i], D2D1::RectF(ir.left + 4, ir.top, ir.left + 30, ir.bottom), col(g_set.muted));
-            text(items[i], D2D1::RectF(ir.left + 36, ir.top, ir.right - 4, ir.bottom), S.small_.p, col(g_set.text));
+            glyph(items[i].icon, D2D1::RectF(ir.left + 4, ir.top, ir.left + 30, ir.bottom), col(g_set.muted));
+            text(items[i].name, D2D1::RectF(ir.left + 36, ir.top, ir.right - 4, ir.bottom), S.small_.p, col(g_set.text));
             hot(ir, K_POPUP, i);
         }
     }
@@ -1129,6 +1232,7 @@ static void headerText() {
 static void closeMenu() {
     if (!g_open) return;
     g_open = false;
+    if (g_drag) ReleaseCapture();
     g_closeTime = GetTickCount64();
     KillTimer(g_wnd, TIMER_ANIM);
     ShowWindow(g_wnd, SW_HIDE);
@@ -1141,7 +1245,7 @@ static void openMenu(const RECT* button = nullptr) {
     place(button);
     if (!makeSurface()) return;
     g_open = true;
-    g_query.clear(); g_armed = -1; g_popupApp = -1; g_hoverKind = NONE; g_hoverI = -1;
+    g_edit.reset(); g_editShift = 0; g_drag = 0; g_notice.clear(); g_armed = -1; g_popupApp = -1; g_hoverKind = NONE; g_hoverI = -1;
     g_view = g_set.view == L"all" ? ALL : g_set.view == L"frequent" ? FREQUENT : FAVOURITES;
     headerText();
     defaultPins();
@@ -1297,10 +1401,50 @@ static void togglePin(int app) {
     layout();
 }
 static void setView(int v) {
-    g_view = (View)v; g_query.clear();
+    g_view = (View)v; g_edit.replace(0, g_query.size(), L"");
     layout(); selectFirst(); paint();
 }
-static void queryChanged() { g_armed = -1; g_popupApp = -1; layout(); selectFirst(); paint(); }
+static void queryChanged() { g_notice.clear(); g_armed = -1; g_popupApp = -1; layout(); selectFirst(); paint(); }
+
+// Asks FloatBar about its pins. Returns 2 if the app is pinned afterwards, 1 if not, 0 if there is no bar to ask.
+// The format is in CONTRACT.md, under "Pinning".
+static int askBar(const wchar_t* action, int app) {
+    HWND bar = FindWindowW(L"FloatBar.Window", nullptr);
+    if (!bar) return 0;
+    const App& a = g_apps[app];
+    wstring target = launchTarget(a), exe;
+    if (a.shortcut) {
+        Com<IShellLinkW> link; Com<IPersistFile> file;
+        wchar_t p[MAX_PATH] = {};
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(link.put()))) &&
+            SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(file.put()))) && SUCCEEDED(file->Load(target.c_str(), STGM_READ)) &&
+            link->GetPath(p, MAX_PATH, nullptr, 0) == S_OK) exe = p;
+    } else {
+        static const PROPERTYKEY targetPath = {{0xb9b4b3fc, 0x2b51, 0x4a42, {0xb5, 0xd8, 0x32, 0x41, 0x46, 0xaf, 0xcf, 0x25}}, 2};
+        Com<IShellItem2> it;
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(it.put()))) &&
+            SUCCEEDED(it->GetString(targetPath, &p)) && p) exe = p;
+        CoTaskMemFree(p);
+    }
+    if (exe.size() < 3 || exe[1] != L':') exe.clear();
+    wstring msg = wstring(action) + L"\n" + target + L"\n" + exe + L"\n" + a.name;
+    COPYDATASTRUCT cd = {g_msgPin, (DWORD)((msg.size() + 1) * sizeof(wchar_t)), (void*)msg.c_str()};
+    DWORD_PTR result = 0;
+    if (!SendMessageTimeoutW(bar, WM_COPYDATA, (WPARAM)g_wnd, (LPARAM)&cd, SMTO_ABORTIFHUNG, 300, &result)) return 0;
+    return result == 1 || result == 2 ? (int)result : 0;
+}
+static void openPopup(int cell, D2D1_POINT_2F at) {
+    g_sel = cell; g_popupApp = g_cells[cell].app; g_popupAt = at; g_hoverKind = NONE; g_hoverI = -1;
+    g_popupItems = {{L"Open", {0xF04B, 0xE768}, A_OPEN}, {L"Run as administrator", {0xF132, 0xEA18}, A_ADMIN},
+                    {pinned(g_apps[g_popupApp].id) ? L"Remove from favourites" : L"Add to favourites", {0xF005, 0xE735}, A_FAVOURITE}};
+    if (int state = askBar(L"query", g_popupApp))
+        g_popupItems.push_back({state == 2 ? L"Unpin from taskbar" : L"Pin to taskbar", {0xF08D, 0xE718}, A_TASKBAR});
+}
+static void toggleTaskbarPin(int app) {
+    int was = askBar(L"query", app), now = was ? askBar(was == 2 ? L"unpin" : L"pin", app) : 0;
+    g_notice = !now || now == was ? L"The taskbar could not change that pin" : now == 2 ? L"Pinned to taskbar" : L"Unpinned from taskbar";
+}
 
 static const Hot* hit(float x, float y) {
     for (size_t i = g_hot.size(); i--;) if (inside(g_hot[i].r, x, y)) return &g_hot[i];
@@ -1324,10 +1468,11 @@ static void leftClick(float x, float y) {
     if (g_popupApp >= 0) {
         int app = g_popupApp;
         g_popupApp = -1;
-        if (p && p->kind == K_POPUP) {
-            if (p->i == 0) { runApp(app, false); return; }
-            if (p->i == 1) { runApp(app, true); return; }
-            togglePin(app);
+        if (p && p->kind == K_POPUP) switch (g_popupItems[p->i].action) {
+            case A_OPEN: runApp(app, false); return;
+            case A_ADMIN: runApp(app, true); return;
+            case A_FAVOURITE: togglePin(app); break;
+            case A_TASKBAR: toggleTaskbarPin(app); break;
         }
         paint();
         return;
@@ -1365,12 +1510,58 @@ static void moveSel(int d) {
     ensureVisible();
     paint();
 }
+static void copyText(const wstring& t) {
+    if (t.empty() || !OpenClipboard(g_wnd)) return;
+    EmptyClipboard();
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t))) {
+        void* p = GlobalLock(h);
+        if (p) { memcpy(p, t.c_str(), (t.size() + 1) * sizeof(wchar_t)); GlobalUnlock(h); }
+        if (!p || !SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
+    CloseClipboard();
+}
+static wstring clipboardText() {
+    wstring out;
+    if (!OpenClipboard(g_wnd)) return out;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (auto* t = (const wchar_t*)GlobalLock(h)) {
+        for (; *t && out.size() < TextBox::LIMIT; t++) {
+            if (*t >= 32 && *t != 127) out += *t;
+            else if (!out.empty() && out.back() != L' ') out += L' ';  // line breaks and tabs become one space
+        }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return out;
+}
+// The usual Windows text box keys. Returns false if the key is not for the search box.
+static bool editKey(WPARAM vk, bool ctrl, bool shift) {
+    TextBox& e = g_edit;
+    wstring before = e.s;
+    if (ctrl && !shift && vk == 'A') e.selectAll();
+    else if ((ctrl && !shift && vk == 'C') || (ctrl && vk == VK_INSERT)) copyText(e.selection());
+    else if ((ctrl && !shift && vk == 'X') || (!ctrl && shift && vk == VK_DELETE)) { if (e.selected()) { copyText(e.selection()); e.insert(L""); } }
+    else if ((ctrl && vk == 'V') || (!ctrl && shift && vk == VK_INSERT)) e.insert(clipboardText());
+    else if (ctrl && !shift && vk == 'Z') e.undo();
+    else if (ctrl && (vk == 'Y' || vk == 'Z')) e.redo();
+    else if (e.s.empty()) return false;  // arrows and the rest move through the apps while the box is empty
+    else if (vk == VK_DELETE) e.erase(ctrl ? e.wordRight(e.caret) : e.right(e.caret));
+    else if (vk == VK_LEFT) e.move(ctrl ? e.wordLeft(e.caret) : e.selected() && !shift ? e.from() : e.left(e.caret), shift);
+    else if (vk == VK_RIGHT) e.move(ctrl ? e.wordRight(e.caret) : e.selected() && !shift ? e.to() : e.right(e.caret), shift);
+    else if (vk == VK_HOME) e.move(0, shift);
+    else if (vk == VK_END) e.move(e.s.size(), shift);
+    else return false;
+    if (e.s != before) queryChanged(); else paint();
+    return true;
+}
 static void key(WPARAM vk) {
     bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    if (GetKeyState(VK_MENU) < 0) ctrl = false;  // AltGr reports Ctrl+Alt, and types letters on many keyboards
     bool grid = trim(g_query).empty() && g_view != ALL;
+    if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU) return;
     if (g_popupApp >= 0) { g_popupApp = -1; if (vk == VK_ESCAPE) { paint(); return; } }
+    if (editKey(vk, ctrl, shift)) return;
     switch (vk) {
-    case VK_ESCAPE: if (g_query.empty()) closeMenu(); else { g_query.clear(); queryChanged(); } break;
+    case VK_ESCAPE: if (g_query.empty()) closeMenu(); else { g_edit.replace(0, g_query.size(), L""); queryChanged(); } break;
     case VK_RETURN: activate(g_sel, ctrl && shift); break;
     case VK_DOWN: moveSel(grid ? g_set.columns : 1); break;
     case VK_UP: moveSel(grid ? -g_set.columns : -1); break;
@@ -1380,30 +1571,23 @@ static void key(WPARAM vk) {
     case VK_PRIOR: for (int i = 0; i < 6; i++) moveSel(-1); break;
     case VK_TAB: setView((g_view + (shift ? 2 : 1)) % 3); break;
     case 'P': if (ctrl && selectable(g_sel) && g_cells[g_sel].app >= 0) { togglePin(g_cells[g_sel].app); paint(); } break;
-    case 'V':
-        if (ctrl && OpenClipboard(g_wnd)) {
-            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (auto* t = (const wchar_t*)GlobalLock(h)) {
-                for (; *t && g_query.size() < 200; t++) if (*t >= 32) g_query += *t;
-                GlobalUnlock(h);
-            }
-            CloseClipboard();
-            queryChanged();
-        }
-        break;
     }
 }
 static void typed(wchar_t c) {
-    if (c == 8) {
-        if (g_query.empty()) return;
-        bool low = IS_LOW_SURROGATE(g_query.back());
-        g_query.pop_back();
-        if (low && !g_query.empty()) g_query.pop_back();
-    } else if (c == 127) {  // Ctrl+Backspace: remove a word
-        while (!g_query.empty() && g_query.back() == L' ') g_query.pop_back();
-        while (!g_query.empty() && g_query.back() != L' ') g_query.pop_back();
-    } else if (c >= 32 && g_query.size() < 200) g_query += c;
-    else return;
-    queryChanged();
+    wstring before = g_query;
+    if (c == 8) g_edit.erase(g_edit.left(g_edit.caret));
+    else if (c == 127) g_edit.erase(g_edit.wordLeft(g_edit.caret));  // Ctrl+Backspace
+    else if (c >= 32) g_edit.insert(wstring(1, c), true);
+    if (g_query != before) queryChanged();
+}
+static bool inSearch(D2D1_POINT_2F d) { return g_popupApp < 0 && inside(searchBox(), d.x, d.y); }
+static void searchMouseDown(float x, bool twice, bool shift) {
+    DWORD now = (DWORD)GetMessageTime();
+    if (twice) { g_edit.selectWord(queryPosAt(x)); g_doubleAt = now; g_drag = 2; }
+    else if (g_doubleAt && now - g_doubleAt < GetDoubleClickTime()) { g_edit.selectAll(); g_doubleAt = 0; g_drag = 2; }
+    else { g_edit.move(queryPosAt(x), shift); g_drag = 1; }
+    SetCapture(g_wnd);
+    paint();
 }
 
 static void takeApps(vector<App>& fresh) {
@@ -1453,18 +1637,35 @@ static LRESULT CALLBACK wndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, w, 0};
         TrackMouseEvent(&t);
         auto d = toDip(lp);
+        if (g_drag) {
+            size_t at = g_drag == 1 ? queryPosAt(d.x) : g_edit.caret;
+            if (at != g_edit.caret) { g_edit.move(at, true); paint(); }
+            return 0;
+        }
         updateHover(d.x, d.y);
         return 0;
     }
     case WM_MOUSELEAVE: if (g_open) updateHover(-1000, -1000); return 0;
-    case WM_LBUTTONDOWN: return 0;
-    case WM_LBUTTONUP: if (g_open) { auto d = toDip(lp); leftClick(d.x, d.y); } return 0;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+        if (g_open) { auto d = toDip(lp); if (inSearch(d)) searchMouseDown(d.x, m == WM_LBUTTONDBLCLK, (wp & MK_SHIFT) != 0); }
+        return 0;
+    case WM_CAPTURECHANGED: g_drag = 0; return 0;
+    case WM_SETCURSOR: {
+        POINT p; GetCursorPos(&p); ScreenToClient(w, &p);
+        bool beam = g_open && LOWORD(lp) == HTCLIENT && inSearch(toDip(MAKELPARAM(p.x, p.y)));
+        SetCursor(LoadCursorW(nullptr, beam ? IDC_IBEAM : IDC_ARROW));
+        return TRUE;
+    }
+    case WM_LBUTTONUP:
+        if (g_drag) { ReleaseCapture(); return 0; }  // the end of a text selection is not a click
+        if (g_open) { auto d = toDip(lp); leftClick(d.x, d.y); } return 0;
     case WM_RBUTTONUP:
         if (g_open) {
             auto d = toDip(lp);
             g_popupApp = -1;
             const Hot* h = hit(d.x, d.y);
-            if (h && h->kind == K_APP) { g_sel = h->i; g_popupApp = g_cells[h->i].app; g_popupAt = d; g_hoverKind = NONE; }
+            g_notice.clear();
+            if (h && h->kind == K_APP) openPopup(h->i, d);
             paint();
         }
         return 0;
@@ -1507,6 +1708,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_msgToggle = RegisterWindowMessageW(L"FloatMenu.Toggle");
     g_msgQuit = RegisterWindowMessageW(L"FloatMenu.Quit");
     g_msgState = RegisterWindowMessageW(L"FloatBar.MenuState");
+    g_msgPin = RegisterWindowMessageW(L"FloatBar.Pin");
     QueryPerformanceFrequency(&g_freq);
 
     int argc = 0;
@@ -1539,6 +1741,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         return 1;
     }
     WNDCLASSEXW wc = {sizeof wc};
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

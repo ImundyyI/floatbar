@@ -117,6 +117,26 @@ inline std::vector<std::string> list(const std::string& v) {
     return out;
 }
 
+// Pinned apps are separated by commas, or by | when a path contains a comma (| cannot be part of a path).
+inline std::vector<std::string> pinList(const std::string& v) {
+    if (v.find('|') == std::string::npos) return list(v);
+    std::vector<std::string> out;
+    for (size_t p = 0; p <= v.size();) {
+        size_t c = std::min(v.find('|', p), v.size());
+        std::string t = trim(v.substr(p, c - p));
+        if (!t.empty()) out.push_back(t);
+        p = c + 1;
+    }
+    return out;
+}
+inline std::string joinPins(const std::vector<std::string>& v) {
+    bool comma = false;
+    for (auto& s : v) if (s.find(',') != std::string::npos) comma = true;
+    std::string out;
+    for (auto& s : v) out += (out.empty() ? "" : comma ? " | " : ", ") + s;
+    return comma && v.size() == 1 ? out + " |" : out;
+}
+
 struct Config {
     // [theme], shared with the start menu
     std::vector<std::string> fonts;
@@ -166,7 +186,7 @@ inline Config makeConfig(const Ini& i) {
     c.imageDim = num(i, "bar.image_dim", 35, 0, 100) / 100;
     c.clock = str(i, "bar.clock", "HH:mm");
     c.date = str(i, "bar.date", "ddd d MMM");
-    c.pinned = list(str(i, "bar.pinned", "explorer.exe"));
+    c.pinned = pinList(str(i, "bar.pinned", "explorer.exe"));
     c.tray = flag(i, "bar.tray_button", true);
     c.quick = flag(i, "bar.quick_settings_button", true);
     c.battery = flag(i, "bar.battery", true);

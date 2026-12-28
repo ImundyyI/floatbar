@@ -609,6 +609,8 @@ struct Item {
     Kind kind = kTask;
     HWND hwnd = nullptr; // null for a pinned app that is not running
     wstring exe, title;
+    wstring appId; // the app's AppUserModelID, when it has one
+    wstring pin;   // its entry in the pinned list, empty when it is not pinned
     HICON iconHandle = nullptr;
     Com<ID2D1Bitmap> icon;
     bool minimised = false, flashing = false;
@@ -616,14 +618,14 @@ struct Item {
     D2D1_RECT_F r = {};
 };
 
-enum Timers { tClock = 1, tRefresh, tAnim, tGif, tTip, tReload, tFullscreen, tMonitors };
+enum Timers { tClock = 1, tRefresh, tAnim, tGif, tTip, tReload, tFullscreen, tMonitors, tPins };
 enum Commands { cSettings = 1, cStartImage, cStartReset, cBarImage, cBarReset, cSignIn, cWinBar, cMeasure, cQuit,
-                cMinimise, cRestore, cClose, cNew };
+                cMinimise, cRestore, cClose, cNew, cPin, cUnpin };
 // GUID_POWER_SAVING_STATUS, which some toolchains do not declare
 static const GUID kPowerSaving = {0xE00958C0, 0xC213, 0x4ACE, {0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5}};
 static const UINT WM_APPBAR = WM_APP + 1;
 
-static UINT mShellHook, mTaskbarCreated, mMenuToggle, mMenuState;
+static UINT mPin, mShellHook, mTaskbarCreated, mMenuToggle, mMenuState;
 static Config cfg;
 static std::string settingsText;
 static wstring pictureStamp; // the two pictures as they were when last loaded
@@ -638,6 +640,7 @@ static bool charging;
 struct MonitorBar;
 static std::vector<std::unique_ptr<MonitorBar>> bars; // one per monitor, the main one first
 static void relayoutAll();
+static void replaceAll();
 static void graphicsLost();
 
 static bool animationsOn() {
@@ -697,26 +700,49 @@ static Com<ID2D1Bitmap> bitmapFromIcon(HICON ic) {
     return bitmapFrom(b);
 }
 // Store apps run inside a shared host window, so their icon comes from the app's identity instead.
-static Com<ID2D1Bitmap> storeAppIcon(HWND h, int px) {
+static bool same(const wstring& a, const wstring& b) { return !lstrcmpiW(a.c_str(), b.c_str()); }
+static const wchar_t kApps[] = L"shell:AppsFolder\\";
+static wstring appIdOf(const wstring& target) { // the id in shell:AppsFolder\<id>, or nothing
+    size_t n = wcslen(kApps);
+    return target.size() > n && same(target.substr(0, n), kApps) ? target.substr(n) : L"";
+}
+static bool isFrameHost(const wstring& exe) { return same(baseName(exe), L"ApplicationFrameHost.exe"); }
+
+// How Windows itself tells apps apart. Store apps all have an id; ordinary programs may set one on a window.
+static wstring windowAppId(HWND h) {
     static const PROPERTYKEY kAppId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
-    Com<ID2D1Bitmap> out;
+    wstring id;
     Com<IPropertyStore> ps;
-    if (FAILED(SHGetPropertyStoreForWindow(h, __uuidof(IPropertyStore), (void**)ps.put()))) return out;
-    PROPVARIANT v;
-    PropVariantInit(&v);
-    if (SUCCEEDED(ps->GetValue(kAppId, &v)) && v.vt == VT_LPWSTR) {
-        Com<IShellItemImageFactory> f;
-        HBITMAP hb = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName((wstring(L"shell:AppsFolder\\") + v.pwszVal).c_str(), nullptr,
-                                                  __uuidof(IShellItemImageFactory), (void**)f.put())) &&
-            SUCCEEDED(f->GetImage({px, px}, SIIGBF_ICONONLY, &hb))) {
-            Com<IWICBitmap> b;
-            gWIC->CreateBitmapFromHBITMAP(hb, nullptr, WICBitmapUsePremultipliedAlpha, b.put());
-            out = bitmapFrom(b);
-            DeleteObject(hb);
-        }
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(h, __uuidof(IPropertyStore), (void**)ps.put()))) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(ps->GetValue(kAppId, &v)) && v.vt == VT_LPWSTR && v.pwszVal) id = v.pwszVal;
+        PropVariantClear(&v);
     }
-    PropVariantClear(&v);
+    if (!id.empty()) return id;
+    typedef LONG(WINAPI * GetId)(HANDLE, UINT32*, PWSTR);
+    static auto getId = (GetId)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId");
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (HANDLE p = getId ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+        wchar_t b[256];
+        UINT32 n = ARRAYSIZE(b);
+        if (getId(p, &n, b) == ERROR_SUCCESS) id = b;
+        CloseHandle(p);
+    }
+    return id;
+}
+static Com<ID2D1Bitmap> shellIcon(const wstring& target, int px) {
+    Com<ID2D1Bitmap> out;
+    Com<IShellItemImageFactory> f;
+    HBITMAP hb = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(target.c_str(), nullptr, __uuidof(IShellItemImageFactory), (void**)f.put())) &&
+        SUCCEEDED(f->GetImage({px, px}, SIIGBF_ICONONLY, &hb))) {
+        Com<IWICBitmap> b;
+        gWIC->CreateBitmapFromHBITMAP(hb, nullptr, WICBitmapUsePremultipliedAlpha, b.put());
+        out = bitmapFrom(b);
+        DeleteObject(hb);
+    }
     return out;
 }
 static Com<ID2D1Bitmap> fileIcon(const wstring& path, int px) {
@@ -752,6 +778,183 @@ static wstring findProgram(const wstring& name) {
     if (SearchPathW(nullptr, name.c_str(), L".exe", 1024, b, nullptr)) return b;
     if (GetWindowsDirectoryW(b, 1024) && exists(wstring(b) + L"\\" + name)) return wstring(b) + L"\\" + name;
     return name;
+}
+
+// ---------------------------------------------------------------- pinned apps
+
+struct Pin {
+    wstring text;  // as written in the settings file: a program name, a full path, or shell:AppsFolder\<id>
+    wstring exe;   // the program its windows belong to, when known
+    wstring appId;
+    wstring name;  // for the hover label
+    bool byName = false; // match any program with this file name, wherever it is
+};
+static std::vector<Pin> pins;
+
+// Programs that run other things. A shortcut that passes them arguments is not "the" app for all their windows.
+static bool isHostProgram(const wstring& exe) {
+    wstring n = lowerW(baseName(exe));
+    for (const wchar_t* h : {L"cmd.exe", L"powershell.exe", L"pwsh.exe", L"mmc.exe", L"rundll32.exe", L"explorer.exe", L"wscript.exe",
+                             L"javaw.exe", L"java.exe", L"python.exe", L"pythonw.exe", L"msedge_proxy.exe", L"chrome_proxy.exe"})
+        if (n == h) return true;
+    return false;
+}
+// Some apps (Discord, Slack) live in a folder named after their version, such as app-1.0.9, that changes with updates.
+static wstring versionFolder(const wstring& exe, wstring* parent = nullptr) {
+    size_t f = exe.find_last_of(L'\\');
+    size_t d = f == wstring::npos || !f ? wstring::npos : exe.find_last_of(L'\\', f - 1);
+    if (d == wstring::npos || !same(exe.substr(d + 1, 4), L"app-")) return L"";
+    if (parent) *parent = exe.substr(0, d + 1);
+    return exe.substr(d + 1, f - d - 1);
+}
+static bool sameProgram(const wstring& a, const wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    if (same(a, b)) return true;
+    wstring pa, pb;
+    return !versionFolder(a, &pa).empty() && !versionFolder(b, &pb).empty() && same(pa, pb) && same(baseName(a), baseName(b));
+}
+static wstring currentVersion(const wstring& exe) { // where the program is now, if an update moved it
+    wstring parent, best = exe;
+    if (exists(exe) || versionFolder(exe, &parent).empty()) return exe;
+    WIN32_FIND_DATAW f;
+    FILETIME newest = {};
+    HANDLE h = FindFirstFileW((parent + L"app-*").c_str(), &f);
+    for (BOOL ok = h != INVALID_HANDLE_VALUE; ok; ok = FindNextFileW(h, &f)) {
+        wstring p = parent + f.cFileName + L"\\" + baseName(exe);
+        if (exists(p) && CompareFileTime(&f.ftLastWriteTime, &newest) > 0) { newest = f.ftLastWriteTime; best = p; }
+    }
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    return best;
+}
+static wstring withoutExe(wstring n) {
+    if (n.size() > 4 && same(n.substr(n.size() - 4), L".exe")) n.resize(n.size() - 4);
+    return n;
+}
+
+static wstring takeString(PWSTR p) { wstring s = p ? p : L""; CoTaskMemFree(p); return s; }
+
+static Pin resolvePin(const wstring& text) {
+    static const GUID kLink = {0xB9B4B3FC, 0x2B51, 0x4A42, {0xB5, 0xD8, 0x32, 0x41, 0x46, 0xAF, 0xCF, 0x25}};
+    static const GUID kLinkArgs = {0x436F2667, 0x14E2, 0x4FEB, {0xB3, 0x0A, 0x14, 0x6C, 0x53, 0xB5, 0xB6, 0x74}};
+    Pin p;
+    p.text = text;
+    p.appId = appIdOf(text);
+    wstring args;
+    bool shortcut = text.size() > 4 && same(text.substr(text.size() - 4), L".lnk");
+    if (!p.appId.empty()) {
+        Com<IShellItem2> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName(text.c_str(), nullptr, __uuidof(IShellItem2), (void**)item.put()))) {
+            PWSTR v = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &v))) p.name = takeString(v);
+            v = nullptr;
+            if (SUCCEEDED(item->GetString({kLink, 2}, &v))) p.exe = takeString(v);
+            v = nullptr;
+            if (SUCCEEDED(item->GetString({kLinkArgs, 100}, &v))) args = takeString(v);
+        }
+        if (same(p.appId, L"Microsoft.Windows.Explorer")) { p.exe = findProgram(L"explorer.exe"); args.clear(); }
+    } else if (shortcut) {
+        Com<IShellLinkW> link;
+        Com<IPersistFile> file;
+        wchar_t b[1024] = L"";
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IShellLinkW), (void**)link.put())) &&
+            SUCCEEDED(link->QueryInterface(__uuidof(IPersistFile), (void**)file.put())) && SUCCEEDED(file->Load(text.c_str(), STGM_READ))) {
+            if (SUCCEEDED(link->GetPath(b, ARRAYSIZE(b), nullptr, 0))) p.exe = b;
+            b[0] = 0;
+            if (SUCCEEDED(link->GetArguments(b, ARRAYSIZE(b)))) args = b;
+        }
+        p.name = baseName(text).substr(0, baseName(text).size() - 4);
+    } else {
+        p.byName = text.find_first_of(L"\\/") == wstring::npos;
+        p.exe = p.byName ? findProgram(text) : currentVersion(resolveSettingPath(utf8(text)));
+        p.name = withoutExe(baseName(text));
+    }
+    // "Update.exe --processStart Discord.exe" starts Discord.exe from the newest version folder beside it.
+    size_t at = lowerW(args).find(L"--processstart");
+    if (at != wstring::npos && same(baseName(p.exe), L"Update.exe")) {
+        wstring name = args.substr(at + 14);
+        size_t from = name.find_first_not_of(L" =\""), to = from == wstring::npos ? from : name.find_first_of(L" ,\"", from);
+        if (from != wstring::npos) {
+            name = name.substr(from, to == wstring::npos ? to : to - from);
+            p.exe = currentVersion(p.exe.substr(0, p.exe.size() - baseName(p.exe).size()) + L"app-\\" + name);
+        }
+    } else if (!args.empty() && isHostProgram(p.exe)) p.exe.clear();
+    if (p.name.empty()) p.name = p.appId;
+    return p;
+}
+static void loadPins() {
+    pins.clear();
+    for (auto& t : cfg.pinned) pins.push_back(resolvePin(wide(t)));
+}
+static bool pinMatches(const Pin& p, const wstring& exe) {
+    if (exe.empty() || p.exe.empty() || isFrameHost(exe)) return false;
+    return p.byName ? same(baseName(p.text), baseName(exe)) || sameProgram(p.exe, exe) : sameProgram(p.exe, exe);
+}
+
+static void launch(const wstring& path) { ShellExecuteW(nullptr, nullptr, path.c_str(), nullptr, homeDir().c_str(), SW_SHOWNORMAL); }
+static bool isStoreApp(const Item& i) {
+    return !i.appId.empty() && (isFrameHost(i.exe) || lowerW(i.exe).find(L"\\windowsapps\\") != wstring::npos);
+}
+static void launchItem(const Item& i) {
+    for (auto& p : pins)
+        if (!i.pin.empty() && p.text == i.pin) {
+            bool byPath = p.appId.empty() && !p.exe.empty() && !same(p.text.substr(p.text.size() - std::min<size_t>(4, p.text.size())), L".lnk");
+            launch(byPath ? currentVersion(p.exe) : p.text);
+            return;
+        }
+    launch(isStoreApp(i) ? kApps + i.appId : currentVersion(i.exe));
+}
+// What to write in the list for an app that is running now.
+static wstring pinTextFor(const Item& i) {
+    if (isStoreApp(i)) return kApps + i.appId;
+    if (!i.appId.empty()) { // the app's own start menu entry, if it has one, survives updates
+        Com<IShellItem> item;
+        if (SUCCEEDED(SHCreateItemFromParsingName((kApps + i.appId).c_str(), nullptr, __uuidof(IShellItem), (void**)item.put())))
+            return kApps + i.appId;
+    }
+    return isFrameHost(i.exe) ? L"" : i.exe;
+}
+static void setPins(const std::vector<std::string>& list) { // takes effect now; the file is written a moment later
+    cfg.pinned = list;
+    SetTimer(mainWindow, tPins, 1, nullptr);
+}
+static bool addPin(const wstring& text) {
+    if (text.empty() || text.size() > 1000 || text.find_first_of(L"|\r\n\"") != wstring::npos) return false;
+    auto list = cfg.pinned;
+    list.push_back(utf8(text));
+    setPins(list);
+    return true;
+}
+static void removePin(const wstring& text) {
+    auto list = cfg.pinned;
+    list.erase(std::remove(list.begin(), list.end(), utf8(text)), list.end());
+    setPins(list);
+}
+// The start menu asks "query", "pin" or "unpin" with four lines: action, target, program path, name.
+// Answers 2 = pinned afterwards, 1 = not pinned, 0 = refused. It must not call other programs while the menu waits.
+static LRESULT pinRequest(const COPYDATASTRUCT* c) {
+    if (!c || !c->lpData || c->cbData < 4 || c->cbData > 16384 || c->cbData % 2) return 0;
+    wstring all((const wchar_t*)c->lpData, c->cbData / 2), part[4];
+    all.resize(std::min(all.size(), all.find(L'\0')));
+    for (size_t n = 0, p = 0; n < 4 && p <= all.size(); n++) {
+        size_t e = std::min(all.find(L'\n', p), all.size());
+        part[n] = all.substr(p, e - p);
+        p = e + 1;
+    }
+    const wstring &action = part[0], &target = part[1], id = appIdOf(target);
+    bool lnk = target.size() > 4 && same(target.substr(target.size() - 4), L".lnk") && target.find(L":\\") == 1;
+    if (id.empty() && !lnk) return 0;
+    wstring exe = same(id, L"Microsoft.Windows.Explorer") ? L"explorer.exe" : isHostProgram(part[2]) ? L"" : part[2];
+    std::vector<wstring> found;
+    for (auto& t : cfg.pinned) {
+        wstring w = wide(t);
+        bool hit = same(w, target);
+        for (auto& p : pins) // the same app, pinned from the bar by its program
+            if (p.text == w && p.appId.empty() && !lnk && !exe.empty() && (pinMatches(p, exe) || (p.byName && same(p.text, exe)))) hit = true;
+        if (hit) found.push_back(w);
+    }
+    if (action == L"pin") return !found.empty() || addPin(target) ? 2 : 0;
+    if (action == L"unpin") { for (auto& w : found) removePin(w); return 1; }
+    return action == L"query" ? (found.empty() ? 1 : 2) : 0;
 }
 static BOOL CALLBACK collect(HWND h, LPARAM l) {
     if (belongsOnBar(h)) ((std::vector<HWND>*)l)->push_back(h);
@@ -806,7 +1009,6 @@ static wstring menuExe() {
     wstring p = exePath();
     return p.substr(0, p.size() - baseName(p).size()) + L"FloatMenu.exe";
 }
-static void launch(const wstring& path) { ShellExecuteW(nullptr, nullptr, path.c_str(), nullptr, homeDir().c_str(), SW_SHOWNORMAL); }
 static void applyWindowsTaskbar() {
     bool want = cfg.hideWindows && !peeking;
     if (want) winBarHidden = hideWindowsTaskbar();
@@ -848,6 +1050,8 @@ static void refreshSoon(UINT ms = 60) { SetTimer(mainWindow, tRefresh, ms, nullp
 struct MonitorBar {
     HMONITOR monitorHandle = nullptr;
     RECT monitor = {};
+    RECT wanted = {}, slot = {}; // the strip of screen asked for, and the one Windows gave
+    bool slotStale = false;
     float S = 1; // pixels per DIP on this monitor
     Surface bar, tip;
     D2D1_RECT_F panel = {};
@@ -917,13 +1121,22 @@ struct MonitorBar {
     void loadIcon(Item& it) {
         int px = (int)lroundf(cfg.iconSize * S);
         if (it.hwnd) {
-            if (lowerW(baseName(it.exe)) == L"applicationframehost.exe") it.icon = storeAppIcon(it.hwnd, px);
+            if (isFrameHost(it.exe) && !it.appId.empty()) it.icon = shellIcon(kApps + it.appId, px);
             if (!it.icon) { it.iconHandle = windowIcon(it.hwnd); it.icon = bitmapFromIcon(it.iconHandle); }
         }
+        else if (!appIdOf(it.pin).empty()) it.icon = shellIcon(it.pin, px);
         if (!it.icon) it.icon = fileIcon(it.exe, px);
     }
     // Brings the list in line with the open windows. Order is stable: new windows go last, pinned apps stay put.
-    void refreshTasks() {
+    // Returns whether anything visible changed: 0 = nothing, 1 = repaint, 2 = the row of apps itself.
+    int refreshTasks() {
+        auto look = [&] {
+            std::vector<std::pair<Item*, wstring>> v;
+            for (auto& i : items) if (i->kind == kTask)
+                v.push_back({i.get(), std::to_wstring(i->minimised + 2 * i->flashing) + L"|" + std::to_wstring((UINT_PTR)i->icon.p) + (cfg.titles ? i->title : L"")});
+            return v;
+        };
+        auto before = look();
         std::vector<HWND> open;
         EnumWindows(collect, (LPARAM)&open);
         if (cfg.ownWindowsOnly && bars.size() > 1)
@@ -939,12 +1152,15 @@ struct MonitorBar {
             auto i = std::make_shared<Item>();
             i->hwnd = *h;
             i->exe = windowExe(*h);
+            i->appId = windowAppId(*h);
             i->title = windowTitle(*h);
             loadIcon(*i);
             running.push_back(i);
         }
         for (auto& i : running) {
             i->minimised = IsIconic(i->hwnd);
+            i->pin.clear();
+            if (i->appId.empty() && isFrameHost(i->exe) && !(i->appId = windowAppId(i->hwnd)).empty()) { i->icon = {}; loadIcon(*i); }
             if (titlesDirty) {
                 i->title = windowTitle(i->hwnd);
                 HICON now = i->iconHandle ? windowIcon(i->hwnd) : nullptr;
@@ -963,18 +1179,24 @@ struct MonitorBar {
             else if (!i->hwnd) launchers.push_back(i);
         }
         if (start) next.push_back(start);
-        for (auto& p : cfg.pinned) {
-            wstring name = lowerW(baseName(wide(p)));
-            bool any = false;
+        // An app's own id decides first, then its program. So a web app pinned beside its browser keeps its own place.
+        for (auto& p : pins)
             for (auto& i : running)
-                if (i && lowerW(baseName(i->exe)) == name) { next.push_back(i); i = nullptr; any = true; }
+                if (i->pin.empty() && !p.appId.empty() && same(p.appId, i->appId)) i->pin = p.text;
+        for (auto& p : pins)
+            for (auto& i : running) if (i->pin.empty() && pinMatches(p, i->exe)) i->pin = p.text;
+        for (auto& p : pins) {
+            bool any = false;
+            for (auto& i : running) if (i && i->pin == p.text) { next.push_back(i); i = nullptr; any = true; }
             if (any) continue;
             std::shared_ptr<Item> l;
-            for (auto& i : launchers) if (i->title == wide(p)) l = i;
+            for (auto& i : launchers) if (i->pin == p.text) l = i;
             if (!l) {
                 l = std::make_shared<Item>();
-                l->title = wide(p);
-                l->exe = findProgram(l->title);
+                l->pin = p.text;
+                l->appId = p.appId;
+                l->title = p.name;
+                l->exe = p.exe.empty() ? p.text : p.exe;
                 loadIcon(*l);
             }
             next.push_back(l);
@@ -983,6 +1205,11 @@ struct MonitorBar {
         next.insert(next.end(), right.begin(), right.end());
         items.swap(next);
         if (hovered && std::find(items.begin(), items.end(), hovered) == items.end()) hovered = nullptr;
+        auto after = look();
+        if (after == before) return 0;
+        bool sameRow = after.size() == before.size();
+        for (size_t k = 0; sameRow && k < after.size(); k++) sameRow = after[k].first == before[k].first;
+        return sameRow ? 1 : 2;
     }
     void rebuildFixedItems() {
         std::vector<std::shared_ptr<Item>> keep;
@@ -1012,27 +1239,40 @@ struct MonitorBar {
         }
         return 0;
     }
-    void placeBar() {
-        int strip = (int)lroundf((cfg.height + 2 * cfg.margin) * S);
+    // Works out the strip of screen the bar sits in, and keeps maximised windows out of it.
+    // Windows re-lays out every window when that space changes, so it is only told when the space really does change.
+    RECT reserveSpace(int strip) {
         RECT r = monitor;
         if (cfg.top) r.bottom = r.top + strip; else r.top = r.bottom - strip;
+        if (!cfg.reserve) { unreserve(); return r; }
         APPBARDATA d = {sizeof d};
         d.hWnd = bar.hwnd;
-        if (cfg.reserve && !appbar) {
+        if (!appbar) {
             d.uCallbackMessage = WM_APPBAR;
             appbar = SHAppBarMessage(ABM_NEW, &d) != 0;
-            if (appbar) noteReserved(bar.hwnd, true);
-        } else if (!cfg.reserve) unreserve();
-        if (appbar) {
-            d.uEdge = cfg.top ? ABE_TOP : ABE_BOTTOM;
-            d.rc = r;
-            SHAppBarMessage(ABM_QUERYPOS, &d);
-            if (cfg.top) d.rc.bottom = d.rc.top + strip; else d.rc.top = d.rc.bottom - strip;
-            SHAppBarMessage(ABM_SETPOS, &d);
-            r = d.rc;
-            r.left = monitor.left;
-            r.right = monitor.right;
+            if (!appbar) return r;
+            noteReserved(bar.hwnd, true);
+            slot = {};
         }
+        if (EqualRect(&r, &wanted) && !IsRectEmpty(&slot) && !slotStale) return slot;
+        wanted = r;
+        slotStale = false;
+        d.uEdge = cfg.top ? ABE_TOP : ABE_BOTTOM;
+        d.rc = r;
+        SHAppBarMessage(ABM_QUERYPOS, &d);
+        if (cfg.top) d.rc.bottom = d.rc.top + strip; else d.rc.top = d.rc.bottom - strip;
+        r = d.rc;
+        r.left = monitor.left;
+        r.right = monitor.right;
+        if (!EqualRect(&r, &slot)) {
+            slot = r;
+            SHAppBarMessage(ABM_SETPOS, &d);
+        }
+        return slot;
+    }
+    void placeBar() {
+        int strip = (int)lroundf((cfg.height + 2 * cfg.margin) * S);
+        RECT r = reserveSpace(strip);
         bar.x = r.left;
         bar.y = r.top;
         int full = r.right - r.left;
@@ -1305,7 +1545,9 @@ struct MonitorBar {
         placeBar();
         loadBackground();
         renderPanel();
-        SetWindowPos(bar.hwnd, HWND_TOPMOST, bar.x, bar.y, bar.w, bar.h, SWP_NOACTIVATE);
+        RECT now, want = {bar.x, bar.y, bar.x + bar.w, bar.y + bar.h};
+        GetWindowRect(bar.hwnd, &now);
+        if (!EqualRect(&now, &want)) SetWindowPos(bar.hwnd, HWND_TOPMOST, bar.x, bar.y, bar.w, bar.h, SWP_NOACTIVATE);
         repaint();
     }
     void startAnimating() {
@@ -1354,7 +1596,7 @@ struct MonitorBar {
         case kStart: s = L"Start"; break;
         case kTask:
             if (hovered->hwnd) hovered->title = windowTitle(hovered->hwnd);
-            s = hovered->hwnd ? hovered->title : baseName(hovered->title);
+            s = hovered->title;
             break;
         case kTray: s = peeking ? L"Hide the Windows taskbar" : L"Tray icons (shows the Windows taskbar)"; break;
         case kQuick: s = L"Quick settings"; break;
@@ -1400,7 +1642,7 @@ struct MonitorBar {
     }
     void clickTask(Item& i) {
         i.flashing = false;
-        if (!i.hwnd) { launch(i.exe); return; }
+        if (!i.hwnd) { launchItem(i); return; }
         if (i.hwnd == GetForegroundWindow() && !IsIconic(i.hwnd)) { ShowWindowAsync(i.hwnd, SW_MINIMIZE); return; }
         if (IsIconic(i.hwnd)) ShowWindowAsync(i.hwnd, SW_RESTORE);
         SetForegroundWindow(i.hwnd);
@@ -1409,7 +1651,7 @@ struct MonitorBar {
         switch (i.kind) {
         case kStart: openStart(i); break;
         case kTask: clickTask(i); refreshSoon(150); break;
-        case kTray: peeking = !peeking; applyWindowsTaskbar(); relayoutAll(); break;
+        case kTray: peeking = !peeking; applyWindowsTaskbar(); replaceAll(); break;
         case kQuick: case kBattery: tapKeys({VK_LWIN, 'A'}); break;
         case kClock: tapKeys({VK_LWIN, 'N'}); break;
         }
@@ -1417,13 +1659,17 @@ struct MonitorBar {
     void contextMenu(std::shared_ptr<Item> i, POINT pt) {
         hideTip();
         HMENU m = CreatePopupMenu();
+        wstring pinText;
         if (i && i->kind == kTask) {
             if (i->hwnd) {
                 AppendMenuW(m, 0, IsIconic(i->hwnd) ? cRestore : cMinimise, IsIconic(i->hwnd) ? L"Restore" : L"Minimise");
-                if (lowerW(baseName(i->exe)) != L"applicationframehost.exe") AppendMenuW(m, 0, cNew, L"New window");
-                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(m, 0, cClose, L"Close window");
+                if (!isFrameHost(i->exe)) AppendMenuW(m, 0, cNew, L"New window");
+                pinText = i->pin.empty() ? pinTextFor(*i) : L"";
             } else AppendMenuW(m, 0, cNew, L"Open");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            if (!i->pin.empty()) AppendMenuW(m, 0, cUnpin, L"Unpin from taskbar");
+            else if (!pinText.empty()) AppendMenuW(m, 0, cPin, L"Pin to taskbar");
+            if (i->hwnd) AppendMenuW(m, 0, cClose, L"Close window");
         } else {
             AppendMenuW(m, 0, cSettings, L"Edit settings");
             AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1448,13 +1694,15 @@ struct MonitorBar {
         case cBarImage: askPicture(L"background"); break;
         case cBarReset: changeSetting("bar", "image", L""); break;
         case cSignIn: setStartsAtSignIn(!startsAtSignIn()); break;
-        case cWinBar: peeking = !peeking; applyWindowsTaskbar(); relayoutAll(); break;
+        case cWinBar: peeking = !peeking; applyWindowsTaskbar(); replaceAll(); break;
         case cMeasure: AllowSetForegroundWindow(ASFW_ANY); if (HANDLE p = spawn(exePath(), L"--measure")) CloseHandle(p); break;
         case cQuit: PostMessageW(mainWindow, WM_CLOSE, 0, 0); break;
         case cMinimise: ShowWindowAsync(i->hwnd, SW_MINIMIZE); break;
         case cRestore: ShowWindowAsync(i->hwnd, SW_RESTORE); SetForegroundWindow(i->hwnd); break;
         case cClose: PostMessageW(i->hwnd, WM_CLOSE, 0, 0); break;
-        case cNew: launch(i->exe); break;
+        case cNew: launchItem(*i); break;
+        case cPin: addPin(pinText); break;
+        case cUnpin: removePin(i->pin); break;
         }
     }
     void checkFullscreen() {
@@ -1508,9 +1756,14 @@ struct MonitorBar {
 
 // ---------------------------------------------------------------- reacting to Windows
 
+static void replaceAll() { for (auto& b : bars) { b->slotStale = true; b->relayout(); } } // after the Windows taskbar came or went
 static void relayoutAll() { for (auto& b : bars) b->relayout(); }
 static void refreshAll() {
-    for (auto& b : bars) { b->refreshTasks(); b->relayout(); }
+    for (auto& b : bars) {
+        int change = b->refreshTasks();
+        if (change == 2) b->relayout();
+        else if (change) b->repaint();
+    }
     titlesDirty = false;
 }
 static void checkFullscreenAll() { for (auto& b : bars) b->checkFullscreen(); }
@@ -1601,6 +1854,10 @@ static void setActive(HWND h) {
     if (pid == GetCurrentProcessId()) return; // our own right-click menu
     for (HWND o = h; o; o = GetWindow(o, GW_OWNER)) h = o; // a dialog lights up its main window
     activeWindow = h;
+    // A window that was not ready to be listed when it was created is picked up once it is used.
+    bool listed = false;
+    for (auto& b : bars) for (auto& i : b->items) if (i->hwnd == h) listed = true;
+    if (!listed && h && belongsOnBar(h)) refreshSoon();
     for (auto& b : bars) {
         for (auto& i : b->items) if (i->hwnd && i->hwnd == h) i->flashing = false;
         b->startAnimating();
@@ -1634,6 +1891,7 @@ static void loadSettings(bool first) {
     settingsText = text;
     pictureStamp = stamp;
     cfg = next;
+    if (first || old.pinned != cfg.pinned) loadPins();
     if (first) return;
     if (old.iconSize != cfg.iconSize)
         for (auto& b : bars) for (auto& i : b->items) if (i->kind == kTask) { i->icon = {}; b->loadIcon(*i); }
@@ -1684,6 +1942,13 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case tTip: b->showTip(); break;
         case tReload: KillTimer(h, tReload); loadSettings(false); break;
         case tFullscreen: KillTimer(h, tFullscreen); checkFullscreenAll(); break;
+        case tPins: { // pins changed from a right-click menu
+            KillTimer(h, tPins);
+            if (!changeSetting("bar", "pinned", wide(joinPins(cfg.pinned)))) cfg = makeConfig(parseIni(settingsText));
+            loadPins();
+            refreshAll();
+            break;
+        }
         case tMonitors: KillTimer(h, tMonitors); syncMonitors(); break;
         case tGif:
             if (b->startFrames.size() > 1) b->showNextFrame();
@@ -1706,7 +1971,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MBUTTONUP: {
         auto i = b->itemAt(GET_X_LPARAM(l));
-        if (i && i->kind == kTask) launch(i->exe);
+        if (i && i->kind == kTask) launchItem(*i);
         return 0;
     }
     case WM_RBUTTONUP: {
@@ -1718,7 +1983,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_APPBAR:
-        if (w == ABN_POSCHANGED) b->relayout();
+        if (w == ABN_POSCHANGED) { // another bar moved. Only follow if that changes where this one goes.
+            RECT before = b->slot;
+            b->slotStale = true;
+            b->reserveSpace(b->bar.h);
+            if (!EqualRect(&before, &b->slot)) b->relayout();
+        }
         else if (w == ABN_FULLSCREENAPP) SetTimer(mainWindow, tFullscreen, 60, nullptr);
         return 0;
     case WM_DISPLAYCHANGE: // monitors added, removed, moved or resized; wait for it to settle
@@ -1746,6 +2016,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ENDSESSION: // signing out: leave the user's own taskbar setting behind
         if (w && winBarHidden) { winBarHidden = false; restoreWindowsTaskbar(); }
         return 0;
+    case WM_COPYDATA: {
+        auto c = (const COPYDATASTRUCT*)l;
+        return c && c->dwData == mPin && mPin ? pinRequest(c) : 0;
+    }
     case WM_CLOSE: // on any bar: end them all
         if (h != mainWindow) { PostMessageW(mainWindow, WM_CLOSE, 0, 0); return 0; }
         DestroyWindow(h);
@@ -1806,6 +2080,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     }
     darkMenus();
     mTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    mPin = RegisterWindowMessageW(L"FloatBar.Pin");
     mMenuToggle = RegisterWindowMessageW(L"FloatMenu.Toggle");
     mMenuState = RegisterWindowMessageW(L"FloatBar.MenuState");
     UINT shellHook = RegisterWindowMessageW(L"SHELLHOOK");
