@@ -1,8 +1,8 @@
 1 ICON "FloatBar.ico"
 1 24 "FloatBar.manifest"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -10,7 +10,7 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "FloatBar"
       VALUE "ProductName", "FloatBar"
-      VALUE "FileVersion", "0.1"
+      VALUE "FileVersion", "0.3"
     END
   END
   BLOCK "VarFileInfo"

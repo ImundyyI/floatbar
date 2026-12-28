@@ -73,6 +73,11 @@ static wstring exePath() {
     DWORD n = GetModuleFileNameW(nullptr, b, ARRAYSIZE(b));
     return wstring(b, n);
 }
+static wstring homeDir() {
+    wchar_t b[MAX_PATH * 4];
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", b, ARRAYSIZE(b));
+    return n && n < ARRAYSIZE(b) ? wstring(b, n) : L"C:\\";
+}
 static wstring settingsDir() {
     static wstring dir;
     if (dir.empty()) {
@@ -188,7 +193,19 @@ static void noteReserved(HWND h, bool on) {
         if (gReserved->window[i] == (UINT_PTR)h) { gReserved->window[i] = gReserved->window[--n]; return; }
 }
 
-// A second, tiny copy of this program. It waits for the bar to end for any reason and puts the Windows taskbar back.
+// Ends the start menu, and can wait until it is gone so that its files are free.
+static void quitMenu(DWORD waitMs) {
+    HWND menu = FindWindowW(L"FloatMenu.Window", nullptr);
+    if (!menu) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(menu, &pid);
+    HANDLE p = waitMs ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    PostMessageW(menu, RegisterWindowMessageW(L"FloatMenu.Quit"), 0, 0);
+    if (p) { WaitForSingleObject(p, waitMs); CloseHandle(p); }
+}
+
+// A second, tiny copy of this program. It waits for the bar to end for any reason, puts the Windows taskbar back,
+// and ends the start menu, which would otherwise be left running after a crash.
 static int runGuard(DWORD pid) {
     openReserved();
     HANDLE bar = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
@@ -207,6 +224,7 @@ static int runGuard(DWORD pid) {
     }
     DWORD saved;
     if (savedTaskbarState(saved)) restoreWindowsTaskbar();
+    quitMenu(0);
     return 0;
 }
 
@@ -221,6 +239,9 @@ static bool startsAtSignIn() {
     DWORD cb = sizeof b; // Task Manager records "disabled" here with an odd first byte
     return RegGetValueW(HKEY_CURRENT_USER, kApproved, L"FloatBar", RRF_RT_REG_BINARY, nullptr, b, &cb) || !(b[0] & 1);
 }
+static void setStartsAtSignIn(bool on);
+// If FloatBar was moved or updated into another folder, sign-in should start this copy, not the old one.
+static void refreshSignIn() { if (startsAtSignIn()) setStartsAtSignIn(true); }
 static void setStartsAtSignIn(bool on) {
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kApproved, L"FloatBar");
     if (on) {
@@ -592,7 +613,7 @@ enum Commands { cSettings = 1, cStartImage, cStartReset, cBarImage, cBarReset, c
 static const GUID kPowerSaving = {0xE00958C0, 0xC213, 0x4ACE, {0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5}};
 static const UINT WM_APPBAR = WM_APP + 1;
 
-static UINT mShellHook, mTaskbarCreated, mMenuToggle, mMenuQuit, mMenuState;
+static UINT mShellHook, mTaskbarCreated, mMenuToggle, mMenuState;
 static Config cfg;
 static std::string settingsText;
 static HWND mainWindow;   // the bar on the main monitor. It also looks after the timers and events all bars share.
@@ -774,7 +795,7 @@ static wstring menuExe() {
     wstring p = exePath();
     return p.substr(0, p.size() - baseName(p).size()) + L"FloatMenu.exe";
 }
-static void launch(const wstring& path) { ShellExecuteW(nullptr, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+static void launch(const wstring& path) { ShellExecuteW(nullptr, nullptr, path.c_str(), nullptr, homeDir().c_str(), SW_SHOWNORMAL); }
 static void applyWindowsTaskbar() {
     bool want = cfg.hideWindows && !peeking;
     if (want) winBarHidden = hideWindowsTaskbar();
@@ -1410,7 +1431,7 @@ struct MonitorBar {
         int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | (cfg.top ? TPM_TOPALIGN : TPM_BOTTOMALIGN), pt.x, pt.y, 0, bar.hwnd, nullptr);
         DestroyMenu(m);
         switch (c) {
-        case cSettings: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + settingsFile() + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
+        case cSettings: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + settingsFile() + L"\"").c_str(), homeDir().c_str(), SW_SHOWNORMAL); break;
         case cStartImage: askPicture(L"start"); break;
         case cStartReset: changeSetting("start", "image", L""); break;
         case cBarImage: askPicture(L"background"); break;
@@ -1717,7 +1738,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY: {
-        if (HWND menu = FindWindowW(L"FloatMenu.Window", nullptr)) PostMessageW(menu, mMenuQuit, 0, 0);
+        quitMenu(0);
         for (auto& o : bars) o->unreserve();
         if (winBarHidden) { winBarHidden = false; restoreWindowsTaskbar(); }
         PostQuitMessage(0);
@@ -1741,6 +1762,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring cmd = argc > 1 ? argv[1] : L"", arg = argc > 2 ? argv[2] : L"";
     LocalFree(argv);
+    // Windows will not delete a folder that is any program's current folder, and apps started from the bar inherit ours.
+    // Without this, an app opened from the bar would keep the FloatBar folder locked long after FloatBar has quit.
+    SetCurrentDirectoryW(homeDir().c_str());
     if (cmd == L"--guard") return runGuard((DWORD)wcstoul(arg.c_str(), nullptr, 10));
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (cmd == L"--quit" || cmd == L"--restore") {
@@ -1752,6 +1776,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             if (p && WaitForSingleObject(p, 3000) == WAIT_TIMEOUT) TerminateProcess(p, 3);
             if (p) CloseHandle(p);
         }
+        quitMenu(3000);
         restoreWindowsTaskbar();
         return 0;
     }
@@ -1760,6 +1785,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     CreateMutexW(nullptr, FALSE, L"Local\\FloatBar.Instance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    refreshSignIn();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (!initGraphics() || !initTarget()) {
         MessageBoxW(nullptr, L"FloatBar could not start Direct2D.", L"FloatBar", MB_ICONERROR);
@@ -1768,7 +1794,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     darkMenus();
     mTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     mMenuToggle = RegisterWindowMessageW(L"FloatMenu.Toggle");
-    mMenuQuit = RegisterWindowMessageW(L"FloatMenu.Quit");
     mMenuState = RegisterWindowMessageW(L"FloatBar.MenuState");
     UINT shellHook = RegisterWindowMessageW(L"SHELLHOOK");
 

@@ -1,6 +1,6 @@
 # FloatBar
 
-A floating, KDE Plasma-style taskbar for Windows 11. Version 0.2, not yet tested by its author on Windows 11 (see "What was tested").
+A floating, KDE Plasma-style taskbar for Windows 11. Version 0.3, not yet tested by its author on Windows 11 (see "What was tested").
 
 ## Try it
 1. Unzip to a folder you will keep, such as `C:\Tools\FloatBar`.
@@ -38,6 +38,7 @@ under the right heading. `default_settings.cpp` lists them all.
 **Stop it starting at sign-in**: untick "Start at sign-in" in the right-click menu, or switch it off in
 Settings > Apps > Startup. It is off until you turn it on.
 **Remove it**: quit, untick sign-in, delete the folder and `%APPDATA%\FloatBar`.
+Version 0.1 and 0.2 could leave the folder "in use" by apps opened from the bar. Close those apps, or restart the PC, to delete it.
 
 ## Measure CPU and RAM
 The 1% goal is a design target. It has not been measured on Windows 11. To measure it, right-click the bar and choose
