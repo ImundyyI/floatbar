@@ -1,0 +1,1829 @@
+// FloatBar: a floating, Plasma-style taskbar for Windows 11.
+// Plain Win32 + Direct2D (software) + DirectWrite + WIC. It sleeps until something happens.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#define NOMINMAX
+#include <initguid.h>
+#include <windows.h>
+#include <windowsx.h>
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <shlobj.h>
+#include <knownfolders.h>
+#include <propsys.h>
+#include <commdlg.h>
+#include <wtsapi32.h>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+#include "settings.h"
+
+using std::wstring;
+
+// ---------------------------------------------------------------- helpers
+
+template <class T> struct Com {
+    T* p = nullptr;
+    Com() = default;
+    Com(const Com& o) : p(o.p) { if (p) p->AddRef(); }
+    Com(Com&& o) noexcept : p(o.p) { o.p = nullptr; }
+    Com& operator=(Com o) { std::swap(p, o.p); return *this; }
+    ~Com() { if (p) p->Release(); }
+    T* operator->() const { return p; }
+    operator T*() const { return p; }
+    T** put() { if (p) p->Release(); p = nullptr; return &p; }
+};
+
+static wstring wide(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+static std::string utf8(const wstring& w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static wstring lowerW(wstring s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
+static wstring baseName(const wstring& p) {
+    size_t i = p.find_last_of(L"\\/");
+    return i == wstring::npos ? p : p.substr(i + 1);
+}
+static bool exists(const wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+static wstring exePath() {
+    wchar_t b[MAX_PATH * 4];
+    DWORD n = GetModuleFileNameW(nullptr, b, ARRAYSIZE(b));
+    return wstring(b, n);
+}
+static wstring settingsDir() {
+    static wstring dir;
+    if (dir.empty()) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) dir = p;
+        CoTaskMemFree(p);
+        dir += L"\\FloatBar";
+        CreateDirectoryW(dir.c_str(), nullptr);
+    }
+    return dir;
+}
+static wstring settingsFile() { return settingsDir() + L"\\settings.ini"; }
+
+static bool readFile(const wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD size = GetFileSize(h, nullptr), got = 0;
+    bool ok = size < (1u << 20);
+    if (ok) {
+        out.assign(size, 0);
+        ok = size == 0 || (ReadFile(h, &out[0], size, &got, nullptr) && got == size);
+    }
+    CloseHandle(h);
+    return ok;
+}
+// Writes to a temporary file first, so a crash cannot leave half a settings file.
+static bool writeFile(const wstring& path, const std::string& data) {
+    wstring tmp = path + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0;
+    bool ok = WriteFile(h, data.data(), (DWORD)data.size(), &n, nullptr) && n == data.size();
+    CloseHandle(h);
+    return ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+static bool changeSetting(const char* section, const char* key, const wstring& value) {
+    std::string text;
+    if (!readFile(settingsFile(), text)) {
+        if (exists(settingsFile())) return false; // it is there but unreadable: do not replace it
+        text = kDefaultSettings;
+    }
+    return writeFile(settingsFile(), setIniValue(text, section, key, utf8(value)));
+}
+static wstring resolveSettingPath(const std::string& v) {
+    if (v.empty()) return L"";
+    wchar_t b[2048];
+    DWORD n = ExpandEnvironmentStringsW(wide(v).c_str(), b, ARRAYSIZE(b));
+    wstring p = n && n <= ARRAYSIZE(b) ? b : wide(v);
+    bool absolute = p.size() > 1 && (p[1] == L':' || (p[0] == L'\\' && p[1] == L'\\'));
+    return absolute ? p : settingsDir() + L"\\" + p;
+}
+
+// ---------------------------------------------------------------- the Windows taskbar: hide and restore
+
+static const wchar_t kRegKey[] = L"Software\\FloatBar";
+static const wchar_t kRegState[] = L"SavedTaskbarState"; // present only while we have the Windows taskbar hidden
+
+static bool isWindowsTaskbar(HWND h) {
+    wchar_t c[64] = L"";
+    GetClassNameW(h, c, 64);
+    return !wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd");
+}
+static void showWindowsTaskbars(bool show) {
+    for (const wchar_t* cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"})
+        for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, cls, nullptr));)
+            if (!!IsWindowVisible(h) != show) ShowWindowAsync(h, show ? SW_SHOWNA : SW_HIDE);
+}
+static bool savedTaskbarState(DWORD& v) {
+    DWORD cb = sizeof v;
+    return RegGetValueW(HKEY_CURRENT_USER, kRegKey, kRegState, RRF_RT_REG_DWORD, nullptr, &v, &cb) == ERROR_SUCCESS;
+}
+static void setTaskbarState(DWORD s) {
+    APPBARDATA d = {sizeof d};
+    d.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    d.lParam = (LPARAM)s;
+    if (d.hWnd) SHAppBarMessage(ABM_SETSTATE, &d);
+}
+static bool hideWindowsTaskbar() {
+    if (!FindWindowW(L"Shell_TrayWnd", nullptr)) return false;
+    DWORD saved;
+    if (!savedTaskbarState(saved)) { // still there after a crash: then it, not the current state, is the user's choice
+        APPBARDATA d = {sizeof d};
+        saved = (DWORD)SHAppBarMessage(ABM_GETSTATE, &d);
+        if (RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, kRegState, REG_DWORD, &saved, sizeof saved) != ERROR_SUCCESS)
+            return false; // no way back on record, so do not hide it
+    }
+    setTaskbarState(saved | ABS_AUTOHIDE); // auto-hide frees the space the Windows taskbar keeps for itself
+    showWindowsTaskbars(false);
+    return true;
+}
+static void restoreWindowsTaskbar() {
+    DWORD saved;
+    if (savedTaskbarState(saved)) {
+        setTaskbarState(saved);
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kRegState);
+    }
+    showWindowsTaskbars(true);
+}
+
+// The windows that have screen space reserved, in memory shared with the guard so that it can free the space.
+struct Reserved { LONG count; UINT64 window[128]; };
+static Reserved* gReserved;
+static void openReserved() { // stays open until this process ends
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Reserved), L"Local\\FloatBar.Reserved");
+    if (h) gReserved = (Reserved*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Reserved));
+}
+static void noteReserved(HWND h, bool on) {
+    if (!gReserved) return;
+    LONG& n = gReserved->count;
+    if (on && n < (LONG)ARRAYSIZE(gReserved->window)) gReserved->window[n++] = (UINT_PTR)h;
+    for (LONG i = 0; !on && i < n; i++)
+        if (gReserved->window[i] == (UINT_PTR)h) { gReserved->window[i] = gReserved->window[--n]; return; }
+}
+
+// A second, tiny copy of this program. It waits for the bar to end for any reason and puts the Windows taskbar back.
+static int runGuard(DWORD pid) {
+    openReserved();
+    HANDLE bar = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+    RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'B');
+    while (bar) {
+        DWORD r = MsgWaitForMultipleObjects(1, &bar, FALSE, INFINITE, QS_ALLINPUT);
+        if (r != WAIT_OBJECT_0 + 1) break;
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+            if (m.message == WM_HOTKEY) TerminateProcess(bar, 3); // the way out if the bar is frozen
+    }
+    for (LONG i = 0; gReserved && i < gReserved->count; i++) { // after a crash, give back the reserved screen space
+        APPBARDATA d = {sizeof d};
+        d.hWnd = (HWND)(UINT_PTR)gReserved->window[i];
+        SHAppBarMessage(ABM_REMOVE, &d);
+    }
+    DWORD saved;
+    if (savedTaskbarState(saved)) restoreWindowsTaskbar();
+    return 0;
+}
+
+// ---------------------------------------------------------------- start at sign-in
+
+static const wchar_t kRun[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t kApproved[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+static bool startsAtSignIn() {
+    if (RegGetValueW(HKEY_CURRENT_USER, kRun, L"FloatBar", RRF_RT_REG_SZ, nullptr, nullptr, nullptr)) return false;
+    BYTE b[32] = {};
+    DWORD cb = sizeof b; // Task Manager records "disabled" here with an odd first byte
+    return RegGetValueW(HKEY_CURRENT_USER, kApproved, L"FloatBar", RRF_RT_REG_BINARY, nullptr, b, &cb) || !(b[0] & 1);
+}
+static void setStartsAtSignIn(bool on) {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kApproved, L"FloatBar");
+    if (on) {
+        wstring v = L"\"" + exePath() + L"\"";
+        RegSetKeyValueW(HKEY_CURRENT_USER, kRun, L"FloatBar", REG_SZ, v.c_str(), (DWORD)((v.size() + 1) * 2));
+    } else {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRun, L"FloatBar");
+    }
+}
+
+// ---------------------------------------------------------------- picture chooser (runs as its own short-lived process)
+
+// Two different pictures can share a name. A new name also tells the bar that the setting changed.
+static wstring freeName(const wstring& dir, const wstring& file) {
+    wstring name = baseName(file), stem = name, ext;
+    size_t dot = name.find_last_of(L'.');
+    if (dot != wstring::npos) { stem = name.substr(0, dot); ext = name.substr(dot); }
+    WIN32_FILE_ATTRIBUTE_DATA a = {}, b = {};
+    GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &a);
+    for (int n = 2; GetFileAttributesExW((dir + L"\\" + name).c_str(), GetFileExInfoStandard, &b); n++) {
+        if (a.nFileSizeLow == b.nFileSizeLow && !CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime)) break; // same picture
+        name = stem + L" (" + std::to_wstring(n) + L")" + ext;
+    }
+    return name;
+}
+static int runPicker(const wstring& what) {
+    bool start = what == L"start";
+    wchar_t file[2048] = L"";
+    OPENFILENAMEW o = {sizeof o};
+    o.lpstrFilter = L"Pictures\0*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.ico\0All files\0*.*\0";
+    o.lpstrFile = file;
+    o.nMaxFile = ARRAYSIZE(file);
+    o.lpstrTitle = start ? L"Choose a start button picture or animated GIF" : L"Choose a taskbar background";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&o)) return 0;
+    wstring dir = settingsDir() + L"\\images";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    wstring name = freeName(dir, file), dest = dir + L"\\" + name;
+    // Copy it, so the bar keeps working if the original is moved or deleted.
+    if (lstrcmpiW(file, dest.c_str()) && !CopyFileW(file, dest.c_str(), FALSE)) {
+        MessageBoxW(nullptr, L"The picture could not be copied to the settings folder.", L"FloatBar", MB_ICONWARNING);
+        return 1;
+    }
+    if (!changeSetting(start ? "start" : "bar", "image", L"images\\" + name)) {
+        MessageBoxW(nullptr, L"settings.ini could not be saved.", L"FloatBar", MB_ICONWARNING);
+        return 1;
+    }
+    return 0;
+}
+
+static HANDLE spawn(const wstring& exe, const wstring& args) {
+    wstring cmd = L"\"" + exe + L"\" " + args;
+    STARTUPINFOW si = {sizeof si};
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return nullptr;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+// ---------------------------------------------------------------- measuring CPU and RAM (also its own process)
+
+struct Usage { wstring name; double cpu; SIZE_T ram; };
+// CPU seconds used so far and memory in use, for every FloatBar and FloatMenu process except this one.
+static std::map<DWORD, Usage> snapshot() {
+    std::map<DWORD, Usage> out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W e = {sizeof e};
+    for (BOOL ok = snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+        wstring name = lowerW(e.szExeFile);
+        if ((name != L"floatbar.exe" && name != L"floatmenu.exe") || e.th32ProcessID == GetCurrentProcessId()) continue;
+        HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+        if (!p) continue;
+        FILETIME a, b, k, u;
+        PROCESS_MEMORY_COUNTERS m = {sizeof m};
+        if (GetProcessTimes(p, &a, &b, &k, &u) && GetProcessMemoryInfo(p, &m, sizeof m)) {
+            auto secs = [](FILETIME f) { return (((UINT64)f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7; };
+            out[e.th32ProcessID] = {e.szExeFile, secs(k) + secs(u), m.WorkingSetSize};
+        }
+        CloseHandle(p);
+    }
+    if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+    return out;
+}
+static int runMeasure(int seconds) {
+    if (seconds < 1) seconds = 60;
+    if (!FindWindowW(L"FloatBar.Window", nullptr)) {
+        MessageBoxW(nullptr, L"FloatBar is not running. Start it first.", L"FloatBar", MB_ICONWARNING);
+        return 1;
+    }
+    wstring ask = L"This measures FloatBar and FloatMenu for " + std::to_wstring(seconds) +
+                  L" seconds, then shows the result.\n\nPress OK, then leave the PC alone.";
+    if (MessageBoxW(nullptr, ask.c_str(), L"FloatBar", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return 0;
+    auto before = snapshot();
+    ULONGLONG t0 = GetTickCount64();
+    Sleep(seconds * 1000);
+    auto after = snapshot();
+    double wall = (GetTickCount64() - t0) / 1000.0, threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    MEMORYSTATUSEX mem = {sizeof mem};
+    GlobalMemoryStatusEx(&mem);
+    double cpu = 0, ram = 0;
+    wchar_t line[256];
+    wstring text;
+    for (auto& a : after) {
+        auto b = before.find(a.first);
+        if (b == before.end()) continue;
+        double c = 100 * (a.second.cpu - b->second.cpu) / wall / threads;
+        swprintf(line, 256, L"%ls:  CPU %.3f%%,  RAM %.1f MB\n", a.second.name.c_str(), c, a.second.ram / 1048576.0);
+        text += line;
+        cpu += c;
+        ram += (double)a.second.ram;
+    }
+    double share = 100 * ram / (double)mem.ullTotalPhys;
+    swprintf(line, 256, L"\nTotal CPU: %.3f%% of the whole PC (%ls)\nTotal RAM: %.2f%% of %.0f GB (%ls)\n", cpu,
+             cpu < 1 ? L"under 1%" : L"OVER 1%", share, mem.ullTotalPhys / 1073741824.0, share < 1 ? L"under 1%" : L"OVER 1%");
+    MessageBoxW(nullptr, (text + line + L"\nPress Ctrl+C to copy this.").c_str(), L"FloatBar CPU and RAM", MB_OK);
+    return 0;
+}
+
+// ---------------------------------------------------------------- graphics
+
+static Com<ID2D1Factory> gD2D;
+static Com<IDWriteFactory> gDW;
+static Com<IWICImagingFactory> gWIC;
+static Com<ID2D1DCRenderTarget> gRT;
+
+static bool initGraphics() {
+    // Loaded by hand so that the guard process, which never draws, does not pay for these libraries.
+    HMODULE d2d = LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE dw = LoadLibraryExW(L"dwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!d2d || !dw) return false;
+    typedef HRESULT(WINAPI * D2DCreate)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+    typedef HRESULT(WINAPI * DWCreate)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
+    auto mk2d = (D2DCreate)(void*)GetProcAddress(d2d, "D2D1CreateFactory");
+    auto mkdw = (DWCreate)(void*)GetProcAddress(dw, "DWriteCreateFactory");
+    if (!mk2d || !mkdw) return false;
+    if (FAILED(mk2d(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)gD2D.put()))) return false;
+    if (FAILED(mkdw(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)gDW.put()))) return false;
+    return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory),
+                                      (void**)gWIC.put()));
+}
+static bool initTarget() {
+    if (gRT) return true;
+    auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    if (FAILED(gD2D->CreateDCRenderTarget(&props, gRT.put()))) return false;
+    gRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE); // ClearType needs an opaque background
+    return true;
+}
+
+static D2D1_COLOR_F col(uint32_t c, float a = 1) { return D2D1::ColorF(c, a); }
+static Com<ID2D1SolidColorBrush> brush(uint32_t c, float a = 1) {
+    Com<ID2D1SolidColorBrush> b;
+    gRT->CreateSolidColorBrush(col(c, a), b.put());
+    return b;
+}
+static Com<ID2D1LinearGradientBrush> gradient(uint32_t c1, uint32_t c2, float a, float x0, float x1) {
+    D2D1_GRADIENT_STOP s[2] = {{0, col(c1, a)}, {1, col(c2, a)}};
+    Com<ID2D1GradientStopCollection> sc;
+    Com<ID2D1LinearGradientBrush> b;
+    gRT->CreateGradientStopCollection(s, 2, sc.put());
+    if (sc) gRT->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({x0, 0}, {x1, 0}), sc, b.put());
+    return b;
+}
+
+// A window whose pixels, including transparency, come from a bitmap in memory.
+struct Surface {
+    HWND hwnd = nullptr;
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    void* bits = nullptr;
+    int x = 0, y = 0, w = 0, h = 0;
+    bool resize(int nw, int nh) {
+        if (dc && nw == w && nh == h) return true;
+        release();
+        BITMAPINFO bi = {};
+        bi.bmiHeader = {sizeof(BITMAPINFOHEADER), nw, -nh, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
+        dc = CreateCompatibleDC(nullptr);
+        bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) { release(); return false; }
+        old = SelectObject(dc, bmp);
+        w = nw; h = nh;
+        return true;
+    }
+    void release() {
+        if (bmp) { SelectObject(dc, old); DeleteObject(bmp); }
+        if (dc) DeleteDC(dc);
+        dc = nullptr; bmp = nullptr; bits = nullptr; w = h = 0;
+    }
+    template <class F> bool render(RECT& r, F draw) {
+        RECT all = {0, 0, w, h};
+        if (!dc || !IntersectRect(&r, &r, &all) || !initTarget() || FAILED(gRT->BindDC(dc, &r))) return false;
+        gRT->BeginDraw();
+        gRT->SetTransform(D2D1::Matrix3x2F::Translation((float)-r.left, (float)-r.top));
+        gRT->Clear(D2D1::ColorF(0, 0));
+        draw();
+        return SUCCEEDED(gRT->EndDraw());
+    }
+    // Repaints one rectangle and sends only that rectangle to the compositor.
+    template <class F> bool paint(RECT r, F draw) {
+        return render(r, draw) && present(r);
+    }
+    bool present(const RECT& r) {
+        POINT src = {0, 0}, dst = {x, y};
+        SIZE size = {w, h};
+        BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UPDATELAYEREDWINDOWINFO u = {sizeof u};
+        u.pptDst = &dst; u.psize = &size; u.hdcSrc = dc; u.pptSrc = &src;
+        u.pblend = &bf; u.dwFlags = ULW_ALPHA; u.prcDirty = &r;
+        return UpdateLayeredWindowIndirect(hwnd, &u);
+    }
+};
+
+static Com<ID2D1Bitmap> bitmapFrom(IWICBitmapSource* src, int w = 0, int h = 0) {
+    Com<ID2D1Bitmap> out;
+    if (!src || !initTarget()) return out;
+    Com<IWICBitmapSource> cur;
+    UINT sw = 0, sh = 0;
+    src->GetSize(&sw, &sh);
+    Com<IWICFormatConverter> fc;
+    gWIC->CreateFormatConverter(fc.put());
+    if (!fc || FAILED(fc->Initialize(src, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom))) return out;
+    Com<IWICBitmapScaler> sc;
+    IWICBitmapSource* final = fc;
+    if (w > 0 && h > 0 && ((int)sw != w || (int)sh != h)) {
+        gWIC->CreateBitmapScaler(sc.put());
+        if (!sc || FAILED(sc->Initialize(fc, w, h, WICBitmapInterpolationModeFant))) return out;
+        final = sc;
+    }
+    gRT->CreateBitmapFromWicBitmap(final, nullptr, out.put());
+    return out;
+}
+
+static Com<IWICBitmapDecoder> openPicture(const wstring& path) {
+    Com<IWICBitmapDecoder> d;
+    if (!path.empty())
+        gWIC->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, d.put());
+    return d;
+}
+
+static UINT metaUInt(IWICMetadataQueryReader* q, const wchar_t* name, UINT def) {
+    if (!q) return def;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    UINT r = def;
+    if (SUCCEEDED(q->GetMetadataByName(name, &v))) {
+        if (v.vt == VT_UI1) r = v.bVal;
+        else if (v.vt == VT_UI2) r = v.uiVal;
+        else if (v.vt == VT_UI4) r = v.ulVal;
+    }
+    PropVariantClear(&v);
+    return r;
+}
+
+struct Frame { Com<ID2D1Bitmap> bmp; UINT ms; };
+
+// Fits sw x sh inside a box, keeping its shape.
+static void fitBox(UINT sw, UINT sh, int box, int& w, int& h) {
+    float k = (float)box / std::max(1u, std::max(sw, sh));
+    w = std::max(1, (int)lroundf(sw * k));
+    h = std::max(1, (int)lroundf(sh * k));
+}
+
+// Decodes a GIF once, at the size it is shown, into a few small bitmaps. Playing it is then only a copy.
+// Frames above the frame-rate limit are merged, and the total is held under 8 MB.
+static std::vector<Frame> loadAnimation(IWICBitmapDecoder* dec, int box, float fps) {
+    std::vector<Frame> out;
+    UINT count = 0;
+    dec->GetFrameCount(&count);
+    if (!count) return out;
+    GUID fmt = {};
+    dec->GetContainerFormat(&fmt);
+    if (!IsEqualGUID(fmt, GUID_ContainerFormatGif) || count == 1) {
+        // Icons hold several sizes: take the largest.
+        Com<IWICBitmapFrameDecode> best;
+        UINT bw = 0, bh = 0;
+        for (UINT i = 0; i < count; i++) {
+            Com<IWICBitmapFrameDecode> f;
+            UINT w = 0, h = 0;
+            if (SUCCEEDED(dec->GetFrame(i, f.put())) && SUCCEEDED(f->GetSize(&w, &h)) && w > bw) { best = f; bw = w; bh = h; }
+        }
+        int w, h;
+        fitBox(bw, bh, box, w, h);
+        if (best) if (auto b = bitmapFrom(best, w, h)) out.push_back({b, 0});
+        return out;
+    }
+    Com<IWICMetadataQueryReader> gq;
+    dec->GetMetadataQueryReader(gq.put());
+    UINT cw = metaUInt(gq, L"/logscrdesc/Width", 0), ch = metaUInt(gq, L"/logscrdesc/Height", 0);
+    if (!cw || !ch || (uint64_t)cw * ch > 16u << 20) return out;
+    int w, h;
+    fitBox(cw, ch, box, w, h);
+
+    std::vector<UINT> delay(count, 100);
+    uint64_t total = 0;
+    for (UINT i = 0; i < count; i++) {
+        Com<IWICBitmapFrameDecode> f;
+        Com<IWICMetadataQueryReader> q;
+        if (SUCCEEDED(dec->GetFrame(i, f.put()))) f->GetMetadataQueryReader(q.put());
+        UINT ms = metaUInt(q, L"/grctlext/Delay", 10) * 10;
+        delay[i] = ms <= 10 ? 100 : ms; // what browsers do with 0 and 1
+        total += delay[i];
+    }
+    float gap = 1000.0f / fps;
+    float maxFrames = std::max(1.0f, (8u << 20) / (float)(w * h * 4));
+    gap = std::max(gap, total / maxFrames);
+
+    std::vector<uint32_t> canvas((size_t)cw * ch), before, px;
+    uint64_t t = 0, shownAt = 0;
+    for (UINT i = 0; i < count; i++) {
+        Com<IWICBitmapFrameDecode> f;
+        if (FAILED(dec->GetFrame(i, f.put()))) break;
+        Com<IWICMetadataQueryReader> q;
+        f->GetMetadataQueryReader(q.put());
+        UINT fx = metaUInt(q, L"/imgdesc/Left", 0), fy = metaUInt(q, L"/imgdesc/Top", 0), fw = 0, fh = 0;
+        UINT disposal = metaUInt(q, L"/grctlext/Disposal", 0);
+        f->GetSize(&fw, &fh);
+        if (!fw || !fh || (uint64_t)fw * fh > 16u << 20) break;
+        Com<IWICFormatConverter> fc;
+        gWIC->CreateFormatConverter(fc.put());
+        if (!fc || FAILED(fc->Initialize(f, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                         WICBitmapPaletteTypeCustom))) break;
+        px.resize((size_t)fw * fh);
+        if (FAILED(fc->CopyPixels(nullptr, fw * 4, (UINT)(px.size() * 4), (BYTE*)px.data()))) break;
+        if (disposal == 3) before = canvas;
+        for (UINT y = 0; y < fh && fy + y < ch; y++)
+            for (UINT x = 0; x < fw && fx + x < cw; x++)
+                if (px[(size_t)y * fw + x] >> 24) canvas[(size_t)(fy + y) * cw + fx + x] = px[(size_t)y * fw + x];
+        if (out.empty() || (float)(t - shownAt) >= gap - 1) {
+            Com<IWICBitmap> whole;
+            gWIC->CreateBitmapFromMemory(cw, ch, GUID_WICPixelFormat32bppPBGRA, cw * 4, (UINT)(canvas.size() * 4),
+                                         (BYTE*)canvas.data(), whole.put());
+            auto b = bitmapFrom(whole, w, h);
+            if (!b) break;
+            if (!out.empty()) out.back().ms = (UINT)(t - shownAt);
+            out.push_back({b, 0});
+            shownAt = t;
+        }
+        t += delay[i];
+        if (disposal == 3) canvas.swap(before);
+        else if (disposal == 2)
+            for (UINT y = 0; y < fh && fy + y < ch; y++)
+                for (UINT x = 0; x < fw && fx + x < cw; x++) canvas[(size_t)(fy + y) * cw + fx + x] = 0;
+    }
+    if (!out.empty()) out.back().ms = std::max((UINT)gap, (UINT)(t - shownAt));
+    return out;
+}
+
+// ---------------------------------------------------------------- state
+
+enum Kind { kStart, kTask, kTray, kQuick, kBattery, kClock };
+
+struct Item {
+    Kind kind = kTask;
+    HWND hwnd = nullptr; // null for a pinned app that is not running
+    wstring exe, title;
+    HICON iconHandle = nullptr;
+    Com<ID2D1Bitmap> icon;
+    bool minimised = false, flashing = false;
+    float hover = 0, active = 0; // 0..1, animated
+    D2D1_RECT_F r = {};
+};
+
+enum Timers { tClock = 1, tRefresh, tAnim, tGif, tTip, tReload, tFullscreen, tMonitors };
+enum Commands { cSettings = 1, cStartImage, cStartReset, cBarImage, cBarReset, cSignIn, cWinBar, cMeasure, cQuit,
+                cMinimise, cRestore, cClose, cNew };
+// GUID_POWER_SAVING_STATUS, which some toolchains do not declare
+static const GUID kPowerSaving = {0xE00958C0, 0xC213, 0x4ACE, {0xAC, 0x77, 0xFE, 0xCC, 0xED, 0x2E, 0xEE, 0xA5}};
+static const UINT WM_APPBAR = WM_APP + 1;
+
+static UINT mShellHook, mTaskbarCreated, mMenuToggle, mMenuQuit, mMenuState;
+static Config cfg;
+static std::string settingsText;
+static HWND mainWindow;   // the bar on the main monitor. It also looks after the timers and events all bars share.
+static HWND activeWindow; // the app being used
+static bool winBarHidden, peeking, displayOff, locked, batterySaver, titlesDirty;
+static HWINEVENTHOOK trayHook;
+static wstring clockText, dateText;
+static int batteryPercent = -1;
+static bool charging;
+
+struct MonitorBar;
+static std::vector<std::unique_ptr<MonitorBar>> bars; // one per monitor, the main one first
+static void relayoutAll();
+static void graphicsLost();
+
+static bool animationsOn() {
+    BOOL on = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+    return on && cfg.animations;
+}
+static Com<IDWriteTextLayout> layoutText(const wstring& s, IDWriteTextFormat* f, float w = 4096, float h = 4096) {
+    Com<IDWriteTextLayout> l;
+    if (f) gDW->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, std::max(0.f, w), std::max(0.f, h), l.put());
+    return l;
+}
+static D2D1_SIZE_F textSize(const wstring& s, IDWriteTextFormat* f) {
+    DWRITE_TEXT_METRICS m = {};
+    if (auto l = layoutText(s, f)) l->GetMetrics(&m);
+    return {std::ceil(m.widthIncludingTrailingWhitespace), std::ceil(m.height)};
+}
+static wstring windowTitle(HWND h) {
+    wchar_t b[256];
+    int n = GetWindowTextW(h, b, 256);
+    return wstring(b, std::max(0, n));
+}
+static wstring windowExe(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    wchar_t b[1024] = L"";
+    DWORD n = 1024;
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        if (!QueryFullProcessImageNameW(p, 0, b, &n)) b[0] = 0;
+        CloseHandle(p);
+    }
+    return b;
+}
+static bool belongsOnBar(HWND h) {
+    if (!IsWindowVisible(h)) return false;
+    LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return false;
+    if (!(ex & WS_EX_APPWINDOW) && (GetWindow(h, GW_OWNER) || (ex & WS_EX_NOACTIVATE))) return false;
+    if (!GetWindowTextLengthW(h)) return false;
+    DWORD cloaked = 0; // other virtual desktops, and suspended Store apps
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) return false;
+    wchar_t c[64] = L"";
+    GetClassNameW(h, c, 64);
+    return wcscmp(c, L"Progman") && wcscmp(c, L"Windows.UI.Core.CoreWindow") && wcsncmp(c, L"FloatBar.", 9) &&
+           wcsncmp(c, L"FloatMenu.", 10);
+}
+static HICON windowIcon(HWND h) {
+    DWORD_PTR r = 0;
+    for (WPARAM which : {ICON_BIG, ICON_SMALL2})
+        if (SendMessageTimeoutW(h, WM_GETICON, which, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 60, &r) && r) return (HICON)r;
+    if (ULONG_PTR c = GetClassLongPtrW(h, GCLP_HICON)) return (HICON)c;
+    return (HICON)GetClassLongPtrW(h, GCLP_HICONSM);
+}
+static Com<ID2D1Bitmap> bitmapFromIcon(HICON ic) {
+    Com<IWICBitmap> b;
+    if (ic) gWIC->CreateBitmapFromHICON(ic, b.put());
+    return bitmapFrom(b);
+}
+// Store apps run inside a shared host window, so their icon comes from the app's identity instead.
+static Com<ID2D1Bitmap> storeAppIcon(HWND h, int px) {
+    static const PROPERTYKEY kAppId = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
+    Com<ID2D1Bitmap> out;
+    Com<IPropertyStore> ps;
+    if (FAILED(SHGetPropertyStoreForWindow(h, __uuidof(IPropertyStore), (void**)ps.put()))) return out;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    if (SUCCEEDED(ps->GetValue(kAppId, &v)) && v.vt == VT_LPWSTR) {
+        Com<IShellItemImageFactory> f;
+        HBITMAP hb = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName((wstring(L"shell:AppsFolder\\") + v.pwszVal).c_str(), nullptr,
+                                                  __uuidof(IShellItemImageFactory), (void**)f.put())) &&
+            SUCCEEDED(f->GetImage({px, px}, SIIGBF_ICONONLY, &hb))) {
+            Com<IWICBitmap> b;
+            gWIC->CreateBitmapFromHBITMAP(hb, nullptr, WICBitmapUsePremultipliedAlpha, b.put());
+            out = bitmapFrom(b);
+            DeleteObject(hb);
+        }
+    }
+    PropVariantClear(&v);
+    return out;
+}
+static Com<ID2D1Bitmap> fileIcon(const wstring& path, int px) {
+    HICON ic = nullptr;
+    UINT id;
+    Com<ID2D1Bitmap> out;
+    if (PrivateExtractIconsW(path.c_str(), 0, px, px, &ic, &id, 1, 0) == 1 && ic) {
+        out = bitmapFromIcon(ic);
+        DestroyIcon(ic);
+    }
+    if (!out) {
+        SHFILEINFOW fi = {};
+        if (SHGetFileInfoW(path.c_str(), 0, &fi, sizeof fi, SHGFI_ICON | SHGFI_LARGEICON) && fi.hIcon) {
+            out = bitmapFromIcon(fi.hIcon);
+            DestroyIcon(fi.hIcon);
+        }
+    }
+    if (!out) out = bitmapFromIcon(LoadIconW(nullptr, IDI_APPLICATION));
+    return out;
+}
+static wstring findProgram(const wstring& name) {
+    wchar_t b[1024];
+    if (ExpandEnvironmentStringsW(name.c_str(), b, 1024) && exists(b)) return b;
+    wstring key = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + name;
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        DWORD cb = sizeof b;
+        if (!RegGetValueW(root, key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, b, &cb)) {
+            wstring p = b;
+            if (p.size() > 1 && p.front() == L'"' && p.back() == L'"') p = p.substr(1, p.size() - 2);
+            return p;
+        }
+    }
+    if (SearchPathW(nullptr, name.c_str(), L".exe", 1024, b, nullptr)) return b;
+    if (GetWindowsDirectoryW(b, 1024) && exists(wstring(b) + L"\\" + name)) return wstring(b) + L"\\" + name;
+    return name;
+}
+static BOOL CALLBACK collect(HWND h, LPARAM l) {
+    if (belongsOnBar(h)) ((std::vector<HWND>*)l)->push_back(h);
+    return TRUE;
+}
+static wstring formatTime(const std::string& f, bool date) {
+    wchar_t b[128] = L"";
+    if (f.empty()) return L"";
+    if (date) GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, wide(f).c_str(), b, 128, nullptr);
+    else GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, wide(f).c_str(), b, 128);
+    return b;
+}
+static bool twoLines() { return cfg.height >= 40 && !dateText.empty(); }
+static wstring clockLine() { return twoLines() || dateText.empty() ? clockText : dateText + L"  " + clockText; }
+static wstring batteryLabel() { return std::to_wstring(batteryPercent) + L"%"; }
+static D2D1_ROUNDED_RECT rounded(D2D1_RECT_F r, float rad) {
+    rad = std::min(rad, std::min(r.right - r.left, r.bottom - r.top) / 2);
+    return {r, rad, rad};
+}
+static D2D1_RECT_F shrink(D2D1_RECT_F r, float d) { return {r.left + d, r.top + d, r.right - d, r.bottom - d}; }
+static void drawText(const wstring& s, IDWriteTextFormat* f, D2D1_RECT_F r, ID2D1Brush* b, bool centre = false) {
+    auto l = layoutText(s, f, r.right - r.left, r.bottom - r.top);
+    if (!l || !b) return;
+    if (centre) l->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    gRT->DrawTextLayout({std::round(r.left), std::round(r.top)}, l, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+static void drawBitmap(ID2D1Bitmap* b, float cx, float cy, float w, float h, float a = 1) {
+    float x = std::round(cx - w / 2), y = std::round(cy - h / 2);
+    gRT->DrawBitmap(b, D2D1::RectF(x, y, x + w, y + h), a, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+}
+static bool readBattery() {
+    SYSTEM_POWER_STATUS p;
+    int before = batteryPercent;
+    bool wasCharging = charging;
+    batteryPercent = -1;
+    if (GetSystemPowerStatus(&p)) {
+        if (!(p.BatteryFlag & 128) && p.BatteryLifePercent <= 100) batteryPercent = p.BatteryLifePercent;
+        charging = p.ACLineStatus == 1;
+        batterySaver = p.SystemStatusFlag == 1;
+    }
+    return batteryPercent != before || charging != wasCharging;
+}
+static void tapKeys(std::initializer_list<WORD> keys) {
+    std::vector<INPUT> in;
+    for (WORD k : keys) { INPUT i = {}; i.type = INPUT_KEYBOARD; i.ki.wVk = k; in.push_back(i); }
+    for (auto k = keys.end(); k != keys.begin();) {
+        INPUT i = {}; i.type = INPUT_KEYBOARD; i.ki.wVk = *--k; i.ki.dwFlags = KEYEVENTF_KEYUP; in.push_back(i);
+    }
+    SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+}
+static wstring menuExe() {
+    wstring p = exePath();
+    return p.substr(0, p.size() - baseName(p).size()) + L"FloatMenu.exe";
+}
+static void launch(const wstring& path) { ShellExecuteW(nullptr, nullptr, path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+static void applyWindowsTaskbar() {
+    bool want = cfg.hideWindows && !peeking;
+    if (want) winBarHidden = hideWindowsTaskbar();
+    else if (winBarHidden) { winBarHidden = false; restoreWindowsTaskbar(); }
+}
+static void askPicture(const wchar_t* what) {
+    AllowSetForegroundWindow(ASFW_ANY);
+    if (HANDLE h = spawn(exePath(), wstring(L"--pick ") + what)) CloseHandle(h);
+}
+static bool isAppWithoutTitle(HWND h) { // some full-screen games have an empty title
+    if (!IsWindowVisible(h) || GetWindowTextLengthW(h) || h == GetShellWindow() || isWindowsTaskbar(h)) return false;
+    if (GetWindowLongW(h, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return false;
+    wchar_t c[64] = L"";
+    GetClassNameW(h, c, 64);
+    for (const wchar_t* shell : {L"Progman", L"WorkerW", L"XamlExplorerHostIslandWindow", L"Windows.UI.Core.CoreWindow"})
+        if (!wcscmp(c, shell)) return false;
+    return wcsncmp(c, L"FloatBar.", 9) && wcsncmp(c, L"FloatMenu.", 10);
+}
+static bool coversMonitor(HWND h, const RECT& monitor) {
+    if (IsIconic(h)) return false;
+    // Without reserved space a normal maximised window also covers the monitor. It still has its title bar.
+    if (!cfg.reserve && IsZoomed(h) && (GetWindowLongW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+    RECT r;
+    GetWindowRect(h, &r);
+    return r.left <= monitor.left && r.top <= monitor.top && r.right >= monitor.right && r.bottom >= monitor.bottom;
+}
+struct TopWindow { HMONITOR monitor; HWND found; };
+static BOOL CALLBACK findTop(HWND h, LPARAM l) { // the frontmost app window on one monitor
+    auto t = (TopWindow*)l;
+    bool app = belongsOnBar(h) || (h == GetForegroundWindow() && isAppWithoutTitle(h));
+    if (!app || IsIconic(h) || MonitorFromWindow(h, MONITOR_DEFAULTTONULL) != t->monitor) return TRUE;
+    t->found = h;
+    return FALSE;
+}
+static void refreshSoon(UINT ms = 60) { SetTimer(mainWindow, tRefresh, ms, nullptr); }
+
+// ---------------------------------------------------------------- one bar on one monitor
+
+struct MonitorBar {
+    HMONITOR monitorHandle = nullptr;
+    RECT monitor = {};
+    float S = 1; // pixels per DIP on this monitor
+    Surface bar, tip;
+    D2D1_RECT_F panel = {};
+    std::vector<std::shared_ptr<Item>> items;
+    std::shared_ptr<Item> hovered, pressed;
+    bool menuOpen = false, fullscreen = false, appbar = false, tipVisible = false, animating = false, gifRunning = false;
+    ULONGLONG lastAnim = 0;
+    wstring fontName;
+    bool nerdFont = false;
+    Com<IDWriteTextFormat> fText, fClock, fDate, fGlyph;
+    Com<ID2D1Bitmap> background, panelPicture;
+    wstring backgroundKey, startKey;
+    std::vector<Frame> startFrames;
+    size_t startFrame = 0;
+    // Every finished GIF frame is kept as plain pixels, so from the second loop on a frame is a memory copy and
+    // Direct2D is not involved. Any other repaint throws the kept frames away.
+    std::vector<std::vector<uint32_t>> startCells;
+
+    ~MonitorBar() {
+        bar.release();
+        tip.release();
+        if (tip.hwnd) DestroyWindow(tip.hwnd);
+        if (bar.hwnd) { SetWindowLongPtrW(bar.hwnd, GWLP_USERDATA, 0); unreserve(); DestroyWindow(bar.hwnd); }
+    }
+    void unreserve() {
+        if (!appbar) return;
+        APPBARDATA d = {sizeof d};
+        d.hWnd = bar.hwnd;
+        SHAppBarMessage(ABM_REMOVE, &d);
+        appbar = false;
+        noteReserved(bar.hwnd, false);
+    }
+
+    Com<IDWriteTextFormat> textFormat(float dip, DWRITE_FONT_WEIGHT weight) {
+        Com<IDWriteTextFormat> f;
+        gDW->CreateTextFormat(fontName.c_str(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                              dip * S, L"", f.put());
+        if (f) {
+            f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        return f;
+    }
+    void loadFonts() {
+        fontName = L"Segoe UI";
+        Com<IDWriteFontCollection> fonts;
+        gDW->GetSystemFontCollection(fonts.put());
+        for (auto& f : cfg.fonts) {
+            UINT32 idx;
+            BOOL ok = FALSE;
+            if (fonts && SUCCEEDED(fonts->FindFamilyName(wide(f).c_str(), &idx, &ok)) && ok) { fontName = wide(f); break; }
+        }
+        nerdFont = fontName.find(L"Nerd") != wstring::npos || (fontName.size() > 3 && fontName.rfind(L" NF") == fontName.size() - 3) ||
+                   fontName.find(L" NF ") != wstring::npos;
+        fText = textFormat(cfg.fontSize, DWRITE_FONT_WEIGHT_NORMAL);
+        fClock = textFormat(cfg.fontSize * 1.12f, DWRITE_FONT_WEIGHT_BOLD);
+        fDate = textFormat(cfg.fontSize * 0.82f, DWRITE_FONT_WEIGHT_NORMAL);
+        fGlyph = textFormat(cfg.startSize * 0.8f, DWRITE_FONT_WEIGHT_NORMAL);
+        if (fGlyph) fGlyph->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (fText) {
+            Com<IDWriteInlineObject> dots;
+            DWRITE_TRIMMING tr = {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            gDW->CreateEllipsisTrimmingSign(fText, dots.put());
+            fText->SetTrimming(&tr, dots);
+        }
+    }
+    void loadIcon(Item& it) {
+        int px = (int)lroundf(cfg.iconSize * S);
+        if (it.hwnd) {
+            if (lowerW(baseName(it.exe)) == L"applicationframehost.exe") it.icon = storeAppIcon(it.hwnd, px);
+            if (!it.icon) { it.iconHandle = windowIcon(it.hwnd); it.icon = bitmapFromIcon(it.iconHandle); }
+        }
+        if (!it.icon) it.icon = fileIcon(it.exe, px);
+    }
+    // Brings the list in line with the open windows. Order is stable: new windows go last, pinned apps stay put.
+    void refreshTasks() {
+        std::vector<HWND> open;
+        EnumWindows(collect, (LPARAM)&open);
+        if (cfg.ownWindowsOnly && bars.size() > 1)
+            open.erase(std::remove_if(open.begin(), open.end(), [&](HWND h) {
+                return MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != monitorHandle; }), open.end());
+        std::vector<std::shared_ptr<Item>> running, next;
+        for (auto& i : items)
+            if (i->kind == kTask && i->hwnd) {
+                auto f = std::find(open.begin(), open.end(), i->hwnd);
+                if (f != open.end()) { running.push_back(i); open.erase(f); }
+            }
+        for (auto h = open.rbegin(); h != open.rend(); ++h) {
+            auto i = std::make_shared<Item>();
+            i->hwnd = *h;
+            i->exe = windowExe(*h);
+            i->title = windowTitle(*h);
+            loadIcon(*i);
+            running.push_back(i);
+        }
+        for (auto& i : running) {
+            i->minimised = IsIconic(i->hwnd);
+            if (titlesDirty) {
+                i->title = windowTitle(i->hwnd);
+                HICON now = i->iconHandle ? windowIcon(i->hwnd) : nullptr;
+                if (now && now != i->iconHandle) {
+                    auto b = bitmapFromIcon(now);
+                    if (b) { i->icon = b; i->iconHandle = now; }
+                }
+            }
+        }
+
+        std::shared_ptr<Item> start;
+        std::vector<std::shared_ptr<Item>> launchers, right;
+        for (auto& i : items) {
+            if (i->kind == kStart) start = i;
+            else if (i->kind != kTask) right.push_back(i);
+            else if (!i->hwnd) launchers.push_back(i);
+        }
+        if (start) next.push_back(start);
+        for (auto& p : cfg.pinned) {
+            wstring name = lowerW(baseName(wide(p)));
+            bool any = false;
+            for (auto& i : running)
+                if (i && lowerW(baseName(i->exe)) == name) { next.push_back(i); i = nullptr; any = true; }
+            if (any) continue;
+            std::shared_ptr<Item> l;
+            for (auto& i : launchers) if (i->title == wide(p)) l = i;
+            if (!l) {
+                l = std::make_shared<Item>();
+                l->title = wide(p);
+                l->exe = findProgram(l->title);
+                loadIcon(*l);
+            }
+            next.push_back(l);
+        }
+        for (auto& i : running) if (i) next.push_back(i);
+        next.insert(next.end(), right.begin(), right.end());
+        items.swap(next);
+        if (hovered && std::find(items.begin(), items.end(), hovered) == items.end()) hovered = nullptr;
+    }
+    void rebuildFixedItems() {
+        std::vector<std::shared_ptr<Item>> keep;
+        for (auto& i : items) if (i->kind == kTask) keep.push_back(i);
+        items.clear();
+        auto add = [&](Kind k) { auto i = std::make_shared<Item>(); i->kind = k; items.push_back(i); };
+        add(kStart);
+        items.insert(items.end(), keep.begin(), keep.end());
+        if (cfg.tray) add(kTray);
+        if (cfg.battery && batteryPercent >= 0) add(kBattery);
+        if (cfg.quick) add(kQuick);
+        add(kClock);
+        hovered = pressed = nullptr;
+    }
+    float itemWidth(const Item& i) {
+        float square = std::max(cfg.iconSize, 24.f) + 16;
+        switch (i.kind) {
+        case kStart: return (cfg.startSize + 14) * S;
+        case kTask: return (cfg.titles && i.hwnd ? square + 140 : square) * S;
+        case kTray: case kQuick: return 34 * S;
+        case kBattery: return textSize(batteryLabel(), fText).width + 42 * S;
+        case kClock: {
+            float w = textSize(clockLine(), fClock).width;
+            if (twoLines()) w = std::max(w, textSize(dateText, fDate).width);
+            return w + 24 * S;
+        }
+        }
+        return 0;
+    }
+    void placeBar() {
+        int strip = (int)lroundf((cfg.height + 2 * cfg.margin) * S);
+        RECT r = monitor;
+        if (cfg.top) r.bottom = r.top + strip; else r.top = r.bottom - strip;
+        APPBARDATA d = {sizeof d};
+        d.hWnd = bar.hwnd;
+        if (cfg.reserve && !appbar) {
+            d.uCallbackMessage = WM_APPBAR;
+            appbar = SHAppBarMessage(ABM_NEW, &d) != 0;
+            if (appbar) noteReserved(bar.hwnd, true);
+        } else if (!cfg.reserve) unreserve();
+        if (appbar) {
+            d.uEdge = cfg.top ? ABE_TOP : ABE_BOTTOM;
+            d.rc = r;
+            SHAppBarMessage(ABM_QUERYPOS, &d);
+            if (cfg.top) d.rc.bottom = d.rc.top + strip; else d.rc.top = d.rc.bottom - strip;
+            SHAppBarMessage(ABM_SETPOS, &d);
+            r = d.rc;
+            r.left = monitor.left;
+            r.right = monitor.right;
+        }
+        bar.x = r.left;
+        bar.y = r.top;
+        int full = r.right - r.left;
+
+        float gap = 4 * S, pad = 7 * S, margin = cfg.margin * S, left = 0, tasks = 0, right = 0;
+        int nTasks = 0;
+        for (auto& i : items) {
+            float w = itemWidth(*i);
+            if (i->kind == kStart) left += w;
+            else if (i->kind == kTask) { tasks += w + gap; nTasks++; }
+            else right += w;
+        }
+        float room = full - 2 * margin - 2 * pad - left - right - 3 * gap;
+        float squeeze = tasks > room && nTasks ? std::max(0.f, room) / tasks : 1;
+        float inner = left + right + 3 * gap + tasks * squeeze;
+        int w = cfg.fit ? std::min(full, (int)std::ceil(inner + 2 * pad + 2 * margin)) : full;
+        if (cfg.fit) bar.x += (full - w) / 2;
+        bar.resize(w, strip);
+        panel = {margin, margin, w - margin, strip - margin};
+
+        float top = panel.top + 5 * S, bottom = panel.bottom - 5 * S;
+        float x = panel.left + pad, rx = panel.right - pad;
+        for (auto it = items.rbegin(); it != items.rend(); ++it)
+            if ((*it)->kind != kStart && (*it)->kind != kTask) {
+                float iw = itemWidth(**it);
+                (*it)->r = {rx - iw, top, rx, bottom};
+                rx -= iw;
+            }
+        for (auto& i : items) if (i->kind == kStart) { i->r = {x, top, x + left, bottom}; x += left + 2 * gap; }
+        if (cfg.centerTasks && !cfg.fit)
+            x = std::max(x, std::min(w / 2.f - tasks * squeeze / 2, rx - gap - tasks * squeeze));
+        for (auto& i : items) if (i->kind == kTask) {
+            float iw = itemWidth(*i) * squeeze;
+            i->r = {x, top, x + iw, bottom};
+            x += iw + gap * squeeze;
+        }
+    }
+    void loadPictures() {
+        startFrame = 0;
+        wstring key = resolveSettingPath(cfg.startImage) + L"|" + std::to_wstring(S * cfg.startSize) + L"|" + std::to_wstring(cfg.gifFps);
+        if (key == startKey && !startFrames.empty()) return;
+        startFrames.clear();
+        startKey = key;
+        for (auto& o : bars) // monitors with the same scaling share one set of frames
+            if (o.get() != this && o->startKey == key && !o->startFrames.empty()) { startFrames = o->startFrames; return; }
+        if (auto d = openPicture(resolveSettingPath(cfg.startImage)))
+            startFrames = loadAnimation(d, (int)lroundf(cfg.startSize * S), cfg.gifFps);
+    }
+    void loadBackground() {
+        wstring path = resolveSettingPath(cfg.image);
+        D2D1_SIZE_F size = {panel.right - panel.left, panel.bottom - panel.top};
+        wstring key = path + L"|" + wide(cfg.imageFit) + L"|" + std::to_wstring((int)size.width) + L"x" + std::to_wstring((int)size.height);
+        if (background && key == backgroundKey) return;
+        background = {};
+        backgroundKey = key;
+        auto d = openPicture(path);
+        Com<IWICBitmapFrameDecode> f;
+        UINT sw = 0, sh = 0;
+        int w = (int)size.width, h = (int)size.height;
+        if (!d || w < 1 || h < 1 || FAILED(d->GetFrame(0, f.put())) || FAILED(f->GetSize(&sw, &sh)) || !sw || !sh) return;
+        if (cfg.imageFit == "tile") {
+            float k = std::min(1.f, 1024.f / std::max(sw, sh)); // a repeating pattern has no need to be larger
+            background = bitmapFrom(f, std::max(1, (int)(sw * k)), std::max(1, (int)(sh * k)));
+        } else if (cfg.imageFit == "stretch") {
+            background = bitmapFrom(f, w, h);
+        } else { // cover: cut out the middle strip with the bar's shape, then scale only that
+            float k = std::max((float)w / sw, (float)h / sh);
+            int cw = std::min((int)sw, std::max(1, (int)lroundf(w / k))), ch = std::min((int)sh, std::max(1, (int)lroundf(h / k)));
+            WICRect c = {((int)sw - cw) / 2, ((int)sh - ch) / 2, cw, ch};
+            Com<IWICBitmapClipper> clip;
+            gWIC->CreateBitmapClipper(clip.put());
+            if (clip && SUCCEEDED(clip->Initialize(f, &c))) background = bitmapFrom(clip, w, h);
+        }
+    }
+    void drawPanel() {
+        // Nearly invisible pixels out to the screen edge, so a click in the gap below a button still lands on it.
+        gRT->FillRectangle(D2D1::RectF(0, 0, (float)bar.w, (float)bar.h), brush(0x000000, 1 / 255.f));
+        float rad = cfg.radius * S;
+        if (cfg.shadow) {
+            int n = (int)std::min(9 * S, cfg.margin * S);
+            for (int i = n; i > 0; i--) {
+                float k = 1 - (float)i / (n + 1);
+                auto r = shrink(panel, (float)-i);
+                r.top += 2 * S; r.bottom += 1 * S;
+                gRT->DrawRoundedRectangle(rounded(r, rad + i), brush(0x000000, 0.26f * k * k), 1.6f);
+            }
+        }
+        auto rr = rounded(panel, rad);
+        gRT->FillRoundedRectangle(rr, brush(cfg.bg, cfg.opacity));
+        if (background) {
+            Com<ID2D1BitmapBrush> b;
+            auto wrap = cfg.imageFit == "tile" ? D2D1_EXTEND_MODE_WRAP : D2D1_EXTEND_MODE_CLAMP;
+            gRT->CreateBitmapBrush(background, D2D1::BitmapBrushProperties(wrap, wrap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR),
+                                   D2D1::BrushProperties(cfg.imageOpacity, D2D1::Matrix3x2F::Translation(panel.left, panel.top)),
+                                   b.put());
+            if (b) gRT->FillRoundedRectangle(rr, b);
+            if (cfg.imageDim > 0) gRT->FillRoundedRectangle(rr, brush(cfg.bg, cfg.imageDim));
+        }
+        auto edge = rounded(shrink(panel, 0.5f * S), rad - 0.5f * S);
+        if (cfg.gradientBorder) {
+            if (auto g = gradient(cfg.accent, cfg.accent2, 0.75f, panel.left, panel.right)) gRT->DrawRoundedRectangle(edge, g, S);
+        } else {
+            gRT->DrawRoundedRectangle(edge, brush(cfg.border), S);
+        }
+    }
+    void drawStart(const Item& i, float cx, float cy) {
+        float size = cfg.startSize * S * (1 + 0.06f * i.hover);
+        if (!startFrames.empty()) {
+            ID2D1Bitmap* b = startFrames[startFrame % startFrames.size()].bmp;
+            auto s = b->GetSize();
+            drawBitmap(b, cx, cy, s.width, s.height);
+            return;
+        }
+        auto g = gradient(cfg.accent, cfg.accent2, 1, cx - size / 2, cx + size / 2);
+        if (!g) return;
+        uint32_t code = (uint32_t)strtoul(cfg.startGlyph.c_str(), nullptr, 16);
+        if (code > 0x20 && code < 0x110000 && nerdFont) {
+            wstring s;
+            if (code < 0x10000) s = wstring(1, (wchar_t)code);
+            else { code -= 0x10000; s += (wchar_t)(0xD800 + (code >> 10)); s += (wchar_t)(0xDC00 + (code & 0x3FF)); }
+            drawText(s, fGlyph, {cx - size, cy - size, cx + size, cy + size}, g, true);
+            return;
+        }
+        // Built-in icon: a ring of dots around a rounded diamond. No font needed.
+        float R = size * 0.42f;
+        for (int k = 0; k < 8; k++) {
+            float a = k * 3.14159265f / 4, d = size * (k % 2 ? 0.045f : 0.07f);
+            gRT->FillEllipse({{cx + R * std::cos(a), cy + R * std::sin(a)}, d, d}, g);
+        }
+        D2D1_MATRIX_3X2_F old;
+        gRT->GetTransform(&old);
+        const float c = 0.70710678f; // 45 degrees about the centre
+        gRT->SetTransform(D2D1::Matrix3x2F(c, c, -c, c, cx - c * cx + c * cy, cy - c * cx - c * cy) *
+                          *D2D1::Matrix3x2F::ReinterpretBaseType(&old));
+        float q = size * 0.17f;
+        gRT->FillRoundedRectangle(rounded({cx - q, cy - q, cx + q, cy + q}, q * 0.45f), g);
+        gRT->SetTransform(old);
+    }
+    void drawItem(const Item& i) {
+        auto r = i.r;
+        float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+        float lit = i.kind == kStart ? std::max(i.hover, menuOpen ? 1.f : 0.f)
+                  : i.kind == kTray ? std::max(i.hover, peeking ? 1.f : 0.f) : std::max(i.hover, i.active * 0.75f);
+        if (lit > 0.01f) gRT->FillRoundedRectangle(rounded(r, std::max(0.f, cfg.radius - 5) * S), brush(cfg.surface, 0.95f * lit));
+        auto ink = brush(cfg.text), soft = brush(cfg.muted);
+        switch (i.kind) {
+        case kStart: drawStart(i, cx, cy); break;
+        case kTask: {
+            float px = std::min(cfg.iconSize * S, std::max(4.f, r.right - r.left - 4 * S));
+            float ix = cfg.titles && i.hwnd ? r.left + std::min((r.right - r.left) / 2, px / 2 + 8 * S) : cx;
+            if (i.icon) drawBitmap(i.icon, ix, cy - S, px, px, i.minimised ? 0.6f : 1);
+            if (cfg.titles && i.hwnd) {
+                D2D1_RECT_F t = {ix + px / 2 + 8 * S, r.top, r.right - 8 * S, r.bottom - 2 * S};
+                if (t.right > t.left + 8 * S) drawText(i.title, fText, t, i.active > 0.5f ? ink : soft);
+            }
+            if (i.hwnd) { // a dot while running, growing to a line for the active window
+                float w = (5 + 15 * i.active + 4 * i.hover * (1 - i.active)) * S, h = 3 * S;
+                float y = cfg.top ? r.top - 3 * S : r.bottom;
+                D2D1_RECT_F p = {cx - w / 2, y, cx + w / 2, y + h};
+                if (i.flashing) gRT->FillRoundedRectangle(rounded(p, h), brush(0xFF9E64));
+                else if (i.active > 0.01f || i.hover > 0.01f) {
+                    if (auto g = gradient(cfg.accent, cfg.accent2, 1, p.left, p.right)) gRT->FillRoundedRectangle(rounded(p, h), g);
+                } else gRT->FillRoundedRectangle(rounded(p, h), brush(cfg.muted, i.minimised ? 0.5f : 0.9f));
+            }
+            break;
+        }
+        case kTray: { // chevron
+            float d = 4.5f * S, up = (cfg.top != peeking) ? -1.f : 1.f;
+            gRT->DrawLine({cx - d, cy + up * d / 2}, {cx, cy - up * d / 2}, soft, 1.6f * S);
+            gRT->DrawLine({cx, cy - up * d / 2}, {cx + d, cy + up * d / 2}, soft, 1.6f * S);
+            break;
+        }
+        case kQuick: // two sliders
+            for (int k = -1; k <= 1; k += 2) {
+                float y = cy + k * 4 * S, knob = cx - k * 3 * S;
+                gRT->DrawLine({cx - 7 * S, y}, {cx + 7 * S, y}, soft, 1.6f * S);
+                gRT->FillEllipse({{knob, y}, 2.8f * S, 2.8f * S}, ink);
+            }
+            break;
+        case kBattery: {
+            D2D1_RECT_F b = {r.left + 8 * S, cy - 5 * S, r.left + 26 * S, cy + 5 * S};
+            gRT->DrawRoundedRectangle(rounded(b, 2.5f * S), soft, 1.3f * S);
+            gRT->FillRectangle(D2D1::RectF(b.right + 1.2f * S, cy - 2 * S, b.right + 2.8f * S, cy + 2 * S), soft);
+            auto f = shrink(b, 2.2f * S);
+            f.right = f.left + (f.right - f.left) * batteryPercent / 100.f;
+            gRT->FillRectangle(f, brush(charging ? 0x9ECE6A : batteryPercent <= 20 ? 0xF7768E : cfg.accent));
+            drawText(batteryLabel(), fText, {r.left + 33 * S, r.top, r.right, r.bottom}, ink);
+            break;
+        }
+        case kClock:
+            if (twoLines()) {
+                float h1 = textSize(clockText, fClock).height, h2 = textSize(dateText, fDate).height;
+                float y = cy - (h1 + h2) / 2;
+                drawText(clockText, fClock, {r.left, y, r.right, y + h1}, ink, true);
+                drawText(dateText, fDate, {r.left, y + h1, r.right, y + h1 + h2}, soft, true);
+            } else {
+                drawText(clockLine(), fClock, r, ink, true);
+            }
+            break;
+        }
+    }
+    RECT outer(const D2D1_RECT_F& r) {
+        return {(LONG)std::floor(r.left - 2 * S), (LONG)std::floor(r.top - 6 * S), (LONG)std::ceil(r.right + 2 * S), (LONG)std::ceil(r.bottom + 6 * S)};
+    }
+    void renderPanel() {
+        panelPicture = {};
+        RECT all = {0, 0, bar.w, bar.h};
+        if (!bar.render(all, [&] { drawPanel(); })) return;
+        GdiFlush();
+        gRT->CreateBitmap(D2D1::SizeU(bar.w, bar.h), bar.bits, bar.w * 4,
+                          D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96),
+                          panelPicture.put());
+    }
+    void repaint(const RECT* dirty = nullptr) {
+        if (fullscreen) return;
+        startCells.clear();
+        RECT r = dirty ? *dirty : RECT{0, 0, bar.w, bar.h};
+        bool ok = bar.paint(r, [&] {
+            // The panel is drawn once and copied from then on, so a GIF frame costs two small copies.
+            if (panelPicture) {
+                auto d = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
+                gRT->DrawBitmap(panelPicture, d, 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, d);
+            } else drawPanel();
+            for (auto& i : items) {
+                RECT o = outer(i->r), x;
+                if (IntersectRect(&x, &o, &r)) drawItem(*i);
+            }
+        });
+#ifdef FLOATBAR_DUMP // test builds only: the bar's pixels, with transparency, for checking without a compositor
+        GdiFlush();
+        if (HANDLE f = CreateFileW(L"dump.raw", GENERIC_WRITE, 7, nullptr, CREATE_ALWAYS, 0, nullptr); f != INVALID_HANDLE_VALUE) {
+            DWORD n; int s[2] = {bar.w, bar.h};
+            WriteFile(f, s, 8, &n, nullptr); WriteFile(f, bar.bits, bar.w * bar.h * 4, &n, nullptr); CloseHandle(f);
+        }
+#endif
+        if (!ok) graphicsLost();
+    }
+    // Every finished GIF frame is kept as plain pixels, so from the second loop on a frame is a memory copy and
+    // Direct2D is not involved. Any other repaint throws the kept frames away.
+
+    void copyCell(const RECT& r, std::vector<uint32_t>& cell, bool save) {
+        int cw = r.right - r.left;
+        if (save) cell.resize((size_t)cw * (r.bottom - r.top));
+        GdiFlush();
+        for (int y = r.top; y < r.bottom; y++) {
+            uint32_t* row = (uint32_t*)bar.bits + (size_t)y * bar.w + r.left;
+            uint32_t* kept = cell.data() + (size_t)(y - r.top) * cw;
+            memcpy(save ? kept : row, save ? row : kept, cw * 4);
+        }
+    }
+    void showNextFrame() {
+        UINT was = startFrames[startFrame].ms;
+        startFrame = (startFrame + 1) % startFrames.size();
+        if (startFrames[startFrame].ms != was) SetTimer(bar.hwnd, tGif, startFrames[startFrame].ms, nullptr);
+        RECT r = outer(items.front()->r), all = {0, 0, bar.w, bar.h};
+        if (!bar.bits || !IntersectRect(&r, &r, &all)) return;
+        if (startCells.size() == startFrames.size() && !startCells[startFrame].empty()) {
+            copyCell(r, startCells[startFrame], false);
+            bar.present(r);
+            return;
+        }
+        auto kept = std::move(startCells); // repaint() clears them
+        repaint(&r);
+        kept.resize(startFrames.size());
+        copyCell(r, kept[startFrame], true);
+        startCells = std::move(kept);
+    }
+    void repaintItem(const Item& i) { RECT r = outer(i.r); repaint(&r); }
+    void relayout() {
+        placeBar();
+        loadBackground();
+        renderPanel();
+        SetWindowPos(bar.hwnd, HWND_TOPMOST, bar.x, bar.y, bar.w, bar.h, SWP_NOACTIVATE);
+        repaint();
+    }
+    void startAnimating() {
+        if (!animating) { animating = true; lastAnim = GetTickCount64(); SetTimer(bar.hwnd, tAnim, 16, nullptr); }
+    }
+    void stepAnimation() {
+        ULONGLONG now = GetTickCount64();
+        float step = animationsOn() ? std::min(0.5f, (now - lastAnim) / 130.f) : 1;
+        lastAnim = now;
+        bool more = false;
+        auto move = [&](float& v, float to) {
+            if (v == to) return false;
+            v = v < to ? std::min(to, v + step) : std::max(to, v - step);
+            if (v != to) more = true;
+            return true;
+        };
+        for (auto& i : items) {
+            bool a = move(i->hover, i == hovered ? 1.f : 0.f);
+            bool b = move(i->active, i->kind == kTask && i->hwnd && i->hwnd == activeWindow ? 1.f : 0.f);
+            if (a || b) repaintItem(*i);
+        }
+        if (!more) { KillTimer(bar.hwnd, tAnim); animating = false; }
+    }
+    // The GIF timer only exists while the GIF is on screen and allowed to move.
+    bool gifShouldRun() {
+        if (startFrames.size() < 2 || fullscreen || displayOff || locked || batterySaver) return false;
+        if (cfg.gifPlay == "never") return false;
+        return cfg.gifPlay != "hover" || (hovered && hovered->kind == kStart);
+    }
+    void updateGif(bool restart = false) {
+        bool want = gifShouldRun();
+        if (want == gifRunning && !restart) return;
+        gifRunning = want;
+        if (want) SetTimer(bar.hwnd, tGif, startFrames[startFrame].ms, nullptr);
+        else KillTimer(bar.hwnd, tGif);
+    }
+    void hideTip() {
+        KillTimer(bar.hwnd, tTip);
+        if (tipVisible) { ShowWindow(tip.hwnd, SW_HIDE); tipVisible = false; tip.release(); }
+    }
+    void showTip() {
+        KillTimer(bar.hwnd, tTip);
+        if (!hovered || fullscreen || menuOpen) return;
+        wstring s;
+        switch (hovered->kind) {
+        case kStart: s = L"Start"; break;
+        case kTask:
+            if (hovered->hwnd) hovered->title = windowTitle(hovered->hwnd);
+            s = hovered->hwnd ? hovered->title : baseName(hovered->title);
+            break;
+        case kTray: s = peeking ? L"Hide the Windows taskbar" : L"Tray icons (shows the Windows taskbar)"; break;
+        case kQuick: s = L"Quick settings"; break;
+        case kBattery: s = batteryLabel() + (charging ? L", plugged in" : L", on battery"); break;
+        case kClock: s = formatTime("dddd d MMMM yyyy", true); break;
+        }
+        if (s.empty()) return;
+        auto size = textSize(s, fText);
+        float maxW = 420 * S;
+        int w = (int)std::ceil(std::min(size.width, maxW) + 24 * S), h = (int)std::ceil(size.height + 14 * S);
+        if (!tip.hwnd)
+            tip.hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                                       L"FloatBar.Tip", L"", WS_POPUP, 0, 0, w, h, bar.hwnd, nullptr, nullptr, nullptr);
+        if (!tip.hwnd || !tip.resize(w, h)) return;
+        int cx = bar.x + (int)((hovered->r.left + hovered->r.right) / 2);
+        tip.x = std::max((int)monitor.left + 4, std::min(cx - w / 2, (int)monitor.right - w - 4));
+        tip.y = cfg.top ? bar.y + (int)(panel.bottom + 8 * S) : bar.y + (int)(panel.top - 8 * S) - h;
+        tip.paint({0, 0, w, h}, [&] {
+            auto r = shrink({0, 0, (float)w, (float)h}, 0.5f * S);
+            auto rr = rounded(r, std::min(cfg.radius, 9.f) * S);
+            gRT->FillRoundedRectangle(rr, brush(cfg.bg, 0.97f));
+            gRT->DrawRoundedRectangle(rr, brush(cfg.border), S);
+            drawText(s, fText, {12 * S, 0, w - 11 * S, (float)h}, brush(cfg.text));
+        });
+        SetWindowPos(tip.hwnd, HWND_TOPMOST, tip.x, tip.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        tipVisible = true;
+    }
+    void openStart(const Item& i) {
+        int l = bar.x + (int)i.r.left, t = bar.y + (int)panel.top, r = bar.x + (int)i.r.right, b = bar.y + (int)panel.bottom;
+        if (HWND m = FindWindowW(L"FloatMenu.Window", nullptr)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(m, &pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(m, mMenuToggle, MAKEWPARAM((WORD)l, (WORD)t), MAKELPARAM((WORD)r, (WORD)b));
+            return;
+        }
+        if (exists(menuExe())) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            wstring a = L"--toggle " + std::to_wstring(l) + L" " + std::to_wstring(t) + L" " + std::to_wstring(r) + L" " + std::to_wstring(b);
+            if (HANDLE h = spawn(menuExe(), a)) { CloseHandle(h); return; }
+        }
+        tapKeys({VK_LWIN}); // no FloatMenu: open the Windows start menu
+    }
+    void clickTask(Item& i) {
+        i.flashing = false;
+        if (!i.hwnd) { launch(i.exe); return; }
+        if (i.hwnd == GetForegroundWindow() && !IsIconic(i.hwnd)) { ShowWindowAsync(i.hwnd, SW_MINIMIZE); return; }
+        if (IsIconic(i.hwnd)) ShowWindowAsync(i.hwnd, SW_RESTORE);
+        SetForegroundWindow(i.hwnd);
+    }
+    void click(Item& i) {
+        switch (i.kind) {
+        case kStart: openStart(i); break;
+        case kTask: clickTask(i); refreshSoon(150); break;
+        case kTray: peeking = !peeking; applyWindowsTaskbar(); relayoutAll(); break;
+        case kQuick: case kBattery: tapKeys({VK_LWIN, 'A'}); break;
+        case kClock: tapKeys({VK_LWIN, 'N'}); break;
+        }
+    }
+    void contextMenu(std::shared_ptr<Item> i, POINT pt) {
+        hideTip();
+        HMENU m = CreatePopupMenu();
+        if (i && i->kind == kTask) {
+            if (i->hwnd) {
+                AppendMenuW(m, 0, IsIconic(i->hwnd) ? cRestore : cMinimise, IsIconic(i->hwnd) ? L"Restore" : L"Minimise");
+                if (lowerW(baseName(i->exe)) != L"applicationframehost.exe") AppendMenuW(m, 0, cNew, L"New window");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, 0, cClose, L"Close window");
+            } else AppendMenuW(m, 0, cNew, L"Open");
+        } else {
+            AppendMenuW(m, 0, cSettings, L"Edit settings");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, 0, cStartImage, L"Choose start button picture or GIF...");
+            if (!cfg.startImage.empty()) AppendMenuW(m, 0, cStartReset, L"Use the built-in start icon");
+            AppendMenuW(m, 0, cBarImage, L"Choose background picture...");
+            if (!cfg.image.empty()) AppendMenuW(m, 0, cBarReset, L"Remove background picture");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, startsAtSignIn() ? MF_CHECKED : 0, cSignIn, L"Start at sign-in");
+            if (cfg.hideWindows) AppendMenuW(m, peeking ? MF_CHECKED : 0, cWinBar, L"Show the Windows taskbar");
+            AppendMenuW(m, 0, cMeasure, L"Measure CPU and RAM...");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(m, 0, cQuit, L"Quit and restore the Windows taskbar");
+        }
+        SetForegroundWindow(bar.hwnd); // without this the menu would not close when clicking elsewhere
+        int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | (cfg.top ? TPM_TOPALIGN : TPM_BOTTOMALIGN), pt.x, pt.y, 0, bar.hwnd, nullptr);
+        DestroyMenu(m);
+        switch (c) {
+        case cSettings: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + settingsFile() + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
+        case cStartImage: askPicture(L"start"); break;
+        case cStartReset: changeSetting("start", "image", L""); break;
+        case cBarImage: askPicture(L"background"); break;
+        case cBarReset: changeSetting("bar", "image", L""); break;
+        case cSignIn: setStartsAtSignIn(!startsAtSignIn()); break;
+        case cWinBar: peeking = !peeking; applyWindowsTaskbar(); relayoutAll(); break;
+        case cMeasure: AllowSetForegroundWindow(ASFW_ANY); if (HANDLE p = spawn(exePath(), L"--measure")) CloseHandle(p); break;
+        case cQuit: PostMessageW(mainWindow, WM_CLOSE, 0, 0); break;
+        case cMinimise: ShowWindowAsync(i->hwnd, SW_MINIMIZE); break;
+        case cRestore: ShowWindowAsync(i->hwnd, SW_RESTORE); SetForegroundWindow(i->hwnd); break;
+        case cClose: PostMessageW(i->hwnd, WM_CLOSE, 0, 0); break;
+        case cNew: launch(i->exe); break;
+        }
+    }
+    void checkFullscreen() {
+        TopWindow t = {monitorHandle, nullptr};
+        EnumWindows(findTop, (LPARAM)&t);
+        bool f = t.found && coversMonitor(t.found, monitor);
+        if (f == fullscreen) return;
+        fullscreen = f;
+        hideTip();
+        if (f) ShowWindow(bar.hwnd, SW_HIDE);
+        else { repaint(); SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        updateGif();
+    }
+    // Moves this bar to a monitor, or picks up that monitor's new position, size and scaling.
+    void attach(HMONITOR m, const RECT& r) {
+        bool moved = m != monitorHandle || !EqualRect(&r, &monitor);
+        monitorHandle = m;
+        monitor = r;
+        if (moved) SetWindowPos(bar.hwnd, nullptr, r.left, r.top, 1, 1, SWP_NOACTIVATE | SWP_NOZORDER);
+        changeScale(GetDpiForWindow(bar.hwnd));
+    }
+    void changeScale(UINT dpi) {
+        if (dpi / 96.f == S && fText) return;
+        S = dpi / 96.f;
+        loadFonts();
+        loadPictures();
+        for (auto& i : items) if (i->kind == kTask) { i->icon = {}; loadIcon(*i); }
+    }
+    void rebuild(bool pictures) {
+        if (pictures) { loadFonts(); loadPictures(); backgroundKey.clear(); }
+        rebuildFixedItems();
+        refreshTasks();
+        relayout();
+        updateGif(true);
+    }
+    std::shared_ptr<Item> itemAt(int x) { // only x matters: the gap above and below counts too
+        for (auto& i : items) if (x >= i->r.left && x < i->r.right) return i;
+        if (!items.empty() && x < items.front()->r.left) return items.front();
+        if (!items.empty() && x >= items.back()->r.right) return items.back();
+        return nullptr;
+    }
+    void setHovered(std::shared_ptr<Item> i) {
+        if (i == hovered) return;
+        hovered = i;
+        hideTip();
+        if (i) SetTimer(bar.hwnd, tTip, 450, nullptr);
+        startAnimating();
+        updateGif();
+    }
+};
+
+// ---------------------------------------------------------------- reacting to Windows
+
+static void relayoutAll() { for (auto& b : bars) b->relayout(); }
+static void refreshAll() {
+    for (auto& b : bars) { b->refreshTasks(); b->relayout(); }
+    titlesDirty = false;
+}
+static void checkFullscreenAll() { for (auto& b : bars) b->checkFullscreen(); }
+static void updateGifs() { for (auto& b : bars) b->updateGif(); }
+static void rebuildAll(bool pictures) {
+    for (auto& b : bars) b->rebuild(pictures);
+    titlesDirty = false;
+}
+static void setMenuOpenOn(HMONITOR where) {
+    for (auto& b : bars) {
+        bool on = where && b->monitorHandle == where;
+        b->hideTip();
+        if (on == b->menuOpen) continue;
+        b->menuOpen = on;
+        for (auto& i : b->items) if (i->kind == kStart) b->repaintItem(*i);
+    }
+}
+// The drawing target was lost: everything made with it has to be made again.
+static void graphicsLost() {
+    static ULONGLONG last;
+    ULONGLONG now = GetTickCount64();
+    if (last && now - last < 2000) return; // do not spin if it keeps failing
+    last = now;
+    gRT = {};
+    for (auto& b : bars) {
+        b->background = b->panelPicture = {};
+        b->startFrames.clear();
+        for (auto& i : b->items) if (i->kind == kTask) { i->icon = {}; b->loadIcon(*i); }
+    }
+    rebuildAll(true);
+}
+
+static BOOL CALLBACK addMonitor(HMONITOR m, HDC, LPRECT, LPARAM l) {
+    MONITORINFO mi = {sizeof mi};
+    if (GetMonitorInfoW(m, &mi)) {
+        auto& v = *(std::vector<std::pair<HMONITOR, RECT>>*)l;
+        if (mi.dwFlags & MONITORINFOF_PRIMARY) v.insert(v.begin(), {m, mi.rcMonitor});
+        else if (!cfg.mainMonitorOnly) v.push_back({m, mi.rcMonitor});
+    }
+    return TRUE;
+}
+// Makes the bars match the connected monitors: adds, moves or removes bars as needed.
+static bool syncMonitors() {
+    std::vector<std::pair<HMONITOR, RECT>> found;
+    EnumDisplayMonitors(nullptr, nullptr, addMonitor, (LPARAM)&found);
+    if (found.empty()) return !bars.empty(); // can happen for a moment while monitors change
+    while (bars.size() > found.size()) bars.pop_back();
+    for (size_t i = 0; i < found.size(); i++) {
+        bool isNew = i == bars.size();
+        if (isNew) {
+            auto b = std::make_unique<MonitorBar>();
+            RECT r = found[i].second;
+            b->bar.hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"FloatBar.Window",
+                                          L"FloatBar", WS_POPUP, r.left, r.top, 1, 1, nullptr, nullptr, nullptr, nullptr);
+            if (!b->bar.hwnd) return !bars.empty();
+            SetWindowLongPtrW(b->bar.hwnd, GWLP_USERDATA, (LONG_PTR)b.get());
+            if (bars.empty()) mainWindow = b->bar.hwnd;
+            bars.push_back(std::move(b));
+        }
+        bars[i]->attach(found[i].first, found[i].second);
+        bars[i]->rebuild(false);
+        if (isNew) ShowWindow(bars[i]->bar.hwnd, SW_SHOWNOACTIVATE);
+    }
+    SetTimer(mainWindow, tFullscreen, 300, nullptr);
+    return true;
+}
+
+static void updateClock(bool force) {
+    wstring c = formatTime(cfg.clock, false), d = formatTime(cfg.date, true);
+    if (force || c != clockText || d != dateText) {
+        bool sameWidth = c.size() == clockText.size() && d == dateText;
+        clockText = c;
+        dateText = d;
+        if (!force) {
+            if (!sameWidth) relayoutAll();
+            else for (auto& b : bars) for (auto& i : b->items) if (i->kind == kClock) b->repaintItem(*i);
+        }
+    }
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    bool seconds = cfg.clock.find('s') != std::string::npos;
+    UINT wait = seconds ? 1000 - t.wMilliseconds : (60 - t.wSecond) * 1000 - t.wMilliseconds;
+    SetTimer(mainWindow, tClock, wait + 15, nullptr);
+}
+static void setActive(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId()) return; // our own right-click menu
+    for (HWND o = h; o; o = GetWindow(o, GW_OWNER)) h = o; // a dialog lights up its main window
+    activeWindow = h;
+    for (auto& b : bars) {
+        for (auto& i : b->items) if (i->hwnd && i->hwnd == h) i->flashing = false;
+        b->startAnimating();
+    }
+    SetTimer(mainWindow, tFullscreen, 120, nullptr); // once, after the new window has settled
+}
+static void CALLBACK onWinEvent(HWINEVENTHOOK, DWORD event, HWND h, LONG obj, LONG child, DWORD, DWORD) {
+    if (obj != OBJID_WINDOW || child || !h) return;
+    if (event == EVENT_SYSTEM_FOREGROUND) setActive(h);
+    else if (event == EVENT_OBJECT_SHOW) { if (winBarHidden && isWindowsTaskbar(h)) ShowWindowAsync(h, SW_HIDE); }
+    else if (event == EVENT_SYSTEM_MOVESIZEEND) { if (cfg.ownWindowsOnly) refreshSoon(); }
+    else if (GetAncestor(h, GA_ROOT) == h) refreshSoon();
+}
+static void watchExplorer() {
+    if (trayHook) UnhookWinEvent(trayHook);
+    trayHook = nullptr;
+    DWORD pid = 0;
+    if (HWND t = FindWindowW(L"Shell_TrayWnd", nullptr)) GetWindowThreadProcessId(t, &pid);
+    // Windows shows its taskbar again at times, for example with the Windows key. Only Explorer is watched for that.
+    if (pid) trayHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, onWinEvent, pid, 0, WINEVENT_OUTOFCONTEXT);
+}
+static void loadSettings(bool first) {
+    std::string text;
+    if (!readFile(settingsFile(), text)) {
+        if (!exists(settingsFile())) writeFile(settingsFile(), text = kDefaultSettings);
+        else if (!first) return; // the editor still has it locked: another change notice follows
+    }
+    if (!first && text == settingsText) return;
+    settingsText = text;
+    Config old = cfg;
+    cfg = makeConfig(parseIni(text));
+    if (first) return;
+    if (old.iconSize != cfg.iconSize)
+        for (auto& b : bars) for (auto& i : b->items) if (i->kind == kTask) { i->icon = {}; b->loadIcon(*i); }
+    updateClock(true);
+    if (!cfg.hideWindows) peeking = false;
+    applyWindowsTaskbar();
+    if (old.mainMonitorOnly != cfg.mainMonitorOnly) syncMonitors();
+    rebuildAll(true);
+}
+
+static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    auto b = (MonitorBar*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!b) return DefWindowProcW(h, m, w, l);
+    if (m == mShellHook && m) {
+        switch (w & 0x7FFF) {
+        case HSHELL_WINDOWCREATED: case HSHELL_WINDOWDESTROYED: case HSHELL_WINDOWREPLACED: refreshSoon(); break;
+        case HSHELL_WINDOWACTIVATED: if (l) setActive((HWND)l); break;
+        case HSHELL_REDRAW: // title or icon change; some programs do this many times a second
+            if (w & 0x8000) {
+                for (auto& o : bars) for (auto& i : o->items)
+                    if (l && i->hwnd == (HWND)l && (HWND)l != activeWindow && !i->flashing) { i->flashing = true; o->repaintItem(*i); }
+            }
+            else if (!titlesDirty) { titlesDirty = true; refreshSoon(400); }
+            break;
+        case HSHELL_MONITORCHANGED: if (cfg.ownWindowsOnly) refreshSoon(); break;
+        }
+        return 0;
+    }
+    if (m == mTaskbarCreated && m) { // Explorer has (re)started. Every bar gets this message.
+        if (b->appbar) { b->appbar = false; noteReserved(h, false); }
+        if (h != mainWindow) { b->relayout(); return 0; }
+        watchExplorer();
+        applyWindowsTaskbar();
+        b->relayout();
+        return 0;
+    }
+    if (m == mMenuState && m) {
+        POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)}; // a point on the monitor where the menu is
+        setMenuOpenOn(w ? MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) : nullptr);
+        return 0;
+    }
+    switch (m) {
+    case WM_TIMER:
+        switch (w) {
+        case tClock: updateClock(false); break;
+        case tRefresh: KillTimer(h, tRefresh); refreshAll(); setActive(GetForegroundWindow()); break;
+        case tAnim: b->stepAnimation(); break;
+        case tTip: b->showTip(); break;
+        case tReload: KillTimer(h, tReload); loadSettings(false); break;
+        case tFullscreen: KillTimer(h, tFullscreen); checkFullscreenAll(); break;
+        case tMonitors: KillTimer(h, tMonitors); syncMonitors(); break;
+        case tGif:
+            if (b->startFrames.size() > 1) b->showNextFrame();
+            break;
+        }
+        return 0;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+        b->setHovered(b->itemAt(GET_X_LPARAM(l)));
+        return 0;
+    }
+    case WM_MOUSELEAVE: b->setHovered(nullptr); return 0;
+    case WM_LBUTTONDOWN: b->hideTip(); b->pressed = b->itemAt(GET_X_LPARAM(l)); return 0;
+    case WM_LBUTTONUP: {
+        auto i = b->itemAt(GET_X_LPARAM(l)), p = b->pressed;
+        b->pressed = nullptr;
+        if (i && i == p) b->click(*i);
+        return 0;
+    }
+    case WM_MBUTTONUP: {
+        auto i = b->itemAt(GET_X_LPARAM(l));
+        if (i && i->kind == kTask) launch(i->exe);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        auto i = b->itemAt(p.x);
+        ClientToScreen(h, &p);
+        b->contextMenu(i, p);
+        return 0;
+    }
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_APPBAR:
+        if (w == ABN_POSCHANGED) b->relayout();
+        else if (w == ABN_FULLSCREENAPP) SetTimer(mainWindow, tFullscreen, 60, nullptr);
+        return 0;
+    case WM_DISPLAYCHANGE: // monitors added, removed, moved or resized; wait for it to settle
+        SetTimer(mainWindow, tMonitors, 250, nullptr);
+        return 0;
+    case WM_DPICHANGED: SetTimer(mainWindow, tMonitors, 250, nullptr); return 0;
+    case WM_TIMECHANGE: updateClock(false); return 0;
+    case WM_SETTINGCHANGE:
+        if (l && !lstrcmpW((LPCWSTR)l, L"intl")) updateClock(false);
+        return 0;
+    case WM_POWERBROADCAST:
+        if (w == PBT_POWERSETTINGCHANGE) {
+            auto s = (POWERBROADCAST_SETTING*)l;
+            if (IsEqualGUID(s->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) displayOff = s->Data[0] == 0;
+        }
+        if (readBattery()) rebuildAll(false);
+        if (w == PBT_APMRESUMEAUTOMATIC) updateClock(false);
+        updateGifs();
+        return TRUE;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_LOCK) locked = true;
+        if (w == WTS_SESSION_UNLOCK) { locked = false; updateClock(false); }
+        updateGifs();
+        return 0;
+    case WM_ENDSESSION: // signing out: leave the user's own taskbar setting behind
+        if (w && winBarHidden) { winBarHidden = false; restoreWindowsTaskbar(); }
+        return 0;
+    case WM_CLOSE: // on any bar: end them all
+        if (h != mainWindow) { PostMessageW(mainWindow, WM_CLOSE, 0, 0); return 0; }
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY: {
+        if (HWND menu = FindWindowW(L"FloatMenu.Window", nullptr)) PostMessageW(menu, mMenuQuit, 0, 0);
+        for (auto& o : bars) o->unreserve();
+        if (winBarHidden) { winBarHidden = false; restoreWindowsTaskbar(); }
+        PostQuitMessage(0);
+        return 0;
+    }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// ---------------------------------------------------------------- start-up
+
+static void darkMenus() { // undocumented but long-standing; without it the right-click menu is white
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    typedef int(WINAPI * SetMode)(int);
+    auto f = ux ? (SetMode)(void*)GetProcAddress(ux, MAKEINTRESOURCEA(135)) : nullptr;
+    if (f) f(2);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    wstring cmd = argc > 1 ? argv[1] : L"", arg = argc > 2 ? argv[2] : L"";
+    LocalFree(argv);
+    if (cmd == L"--guard") return runGuard((DWORD)wcstoul(arg.c_str(), nullptr, 10));
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (cmd == L"--quit" || cmd == L"--restore") {
+        if (HWND b = FindWindowW(L"FloatBar.Window", nullptr)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(b, &pid);
+            HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+            PostMessageW(b, WM_CLOSE, 0, 0);
+            if (p && WaitForSingleObject(p, 3000) == WAIT_TIMEOUT) TerminateProcess(p, 3);
+            if (p) CloseHandle(p);
+        }
+        restoreWindowsTaskbar();
+        return 0;
+    }
+    if (cmd == L"--pick") return runPicker(arg);
+    if (cmd == L"--measure") return runMeasure(_wtoi(arg.c_str()));
+
+    CreateMutexW(nullptr, FALSE, L"Local\\FloatBar.Instance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (!initGraphics() || !initTarget()) {
+        MessageBoxW(nullptr, L"FloatBar could not start Direct2D.", L"FloatBar", MB_ICONERROR);
+        return 1;
+    }
+    darkMenus();
+    mTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    mMenuToggle = RegisterWindowMessageW(L"FloatMenu.Toggle");
+    mMenuQuit = RegisterWindowMessageW(L"FloatMenu.Quit");
+    mMenuState = RegisterWindowMessageW(L"FloatBar.MenuState");
+    UINT shellHook = RegisterWindowMessageW(L"SHELLHOOK");
+
+    WNDCLASSEXW wc = {sizeof wc};
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"FloatBar.Window";
+    RegisterClassExW(&wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"FloatBar.Tip";
+    RegisterClassExW(&wc);
+    HANDLE watch = FindFirstChangeNotificationW(settingsDir().c_str(), FALSE,
+                                                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME);
+    loadSettings(true);
+    openReserved();
+    // The guard comes first: the Windows taskbar is never hidden unless something is ready to bring it back.
+    HANDLE guard = spawn(exePath(), L"--guard " + std::to_wstring(GetCurrentProcessId()));
+    if (guard) CloseHandle(guard); else cfg.hideWindows = false;
+
+    readBattery();
+    if (!syncMonitors()) return 1;
+    updateClock(true);
+    relayoutAll(); // now that the clock has a width
+    watchExplorer();
+    applyWindowsTaskbar();
+    relayoutAll();
+
+    mShellHook = shellHook;
+    RegisterShellHookWindow(mainWindow);
+    SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, onWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, onWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, onWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, onWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+    RegisterPowerSettingNotification(mainWindow, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    RegisterPowerSettingNotification(mainWindow, &GUID_BATTERY_PERCENTAGE_REMAINING, DEVICE_NOTIFY_WINDOW_HANDLE);
+    RegisterPowerSettingNotification(mainWindow, &kPowerSaving, DEVICE_NOTIFY_WINDOW_HANDLE);
+    WTSRegisterSessionNotification(mainWindow, NOTIFY_FOR_THIS_SESSION);
+    setActive(GetForegroundWindow());
+    updateGifs();
+    if (exists(menuExe()) && !FindWindowW(L"FloatMenu.Window", nullptr))
+        if (HANDLE p = spawn(menuExe(), L"--background")) CloseHandle(p);
+
+    bool watching = watch != INVALID_HANDLE_VALUE;
+    for (;;) {
+        DWORD r = MsgWaitForMultipleObjects(watching ? 1 : 0, &watch, FALSE, INFINITE, QS_ALLINPUT);
+        if (watching && r == WAIT_OBJECT_0) {
+            FindNextChangeNotification(watch);
+            SetTimer(mainWindow, tReload, 150, nullptr); // editors save in several steps
+            continue;
+        }
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { bars.clear(); return (int)msg.wParam; }
+            DispatchMessageW(&msg);
+        }
+    }
+}

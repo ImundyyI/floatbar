@@ -1,0 +1,79 @@
+# FloatBar
+
+A floating, KDE Plasma-style taskbar for Windows 11. Version 0.2, not yet tested by its author on Windows 11 (see "What was tested").
+
+## Try it
+1. Unzip to a folder you will keep, such as `C:\Tools\FloatBar`.
+2. Run `FloatBar.exe`. It is unsigned, so SmartScreen may warn you. You can build it yourself instead (below).
+3. Right-click an empty part of the bar for: settings, start button GIF, background picture, start at sign-in, quit.
+
+There is no installer. Running it creates `%APPDATA%\FloatBar\settings.ini`, hides the Windows taskbar, and turns on
+Windows' own "auto-hide taskbar" setting so the space is freed. Both are put back when it closes.
+
+`FloatMenu.exe` in the same folder is the start menu. Without it, the start button opens the normal Windows one.
+
+## Make it yours
+Everything is in one file, `settings.ini`: right-click the bar, then **Edit settings**. Saving applies it at once.
+
+- **Start button**: right-click, then "Choose start button picture or GIF". The file is copied to the settings folder.
+  With a Nerd Font installed, `glyph = F303` in `[start]` shows a symbol instead (Arch in this case).
+- **Background**: right-click, then "Choose background picture". `image_dim` controls how readable the text stays.
+- **Dock look**: `width = fit`. **Top panel**: `position = top`. **Centred apps**: `align = center`.
+- **Monitors**: there is a bar on every monitor, and bars come and go as monitors do. `monitors = main` keeps just one.
+  `show_windows = monitor` makes each bar list only the windows on its own monitor.
+- Two samples are in `examples`.
+
+A new version adds settings to the defaults but never changes your file. To use one that your file lacks, add its line
+under the right heading. `default_settings.cpp` lists them all.
+
+## Get the Windows taskbar back
+| Situation | What to do |
+|---|---|
+| Normal | Right-click the bar, then "Quit and restore the Windows taskbar" |
+| The bar crashed | Nothing. A second small FloatBar process notices and restores it |
+| The bar is frozen | Press **Ctrl+Alt+Shift+B** |
+| Anything else | Run `Restore Windows taskbar.bat` |
+| Last resort | Task Manager (Ctrl+Shift+Esc), right-click Windows Explorer, Restart. If the taskbar still hides itself, turn off Settings > Personalisation > Taskbar > Taskbar behaviours > Automatically hide |
+
+**Stop it starting at sign-in**: untick "Start at sign-in" in the right-click menu, or switch it off in
+Settings > Apps > Startup. It is off until you turn it on.
+**Remove it**: quit, untick sign-in, delete the folder and `%APPDATA%\FloatBar`.
+
+## Measure CPU and RAM
+The 1% goal is a design target. It has not been measured on Windows 11. To measure it, right-click the bar and choose
+**Measure CPU and RAM**, or run `Measure CPU and RAM.bat`. It takes a minute. It is built into FloatBar.exe, so
+PowerShell's rules about unsigned scripts do not apply.
+
+Do it once with the built-in icon and once with your GIF. If the GIF costs too much, lower `gif_max_fps`
+or set `gif_play = hover`. It does not count the extra work Windows' own compositor (`dwm.exe`) does to show the GIF.
+
+## Why it should be light
+- C++ on plain Win32, one small .exe. No browser engine, .NET or background service.
+- No polling. Windows tells it when windows, focus, battery or settings change. The clock wakes it once a minute.
+- A GIF is decoded once at button size and capped at 15 frames a second. After its first loop each frame is a memory
+  copy. It stops while the screen is off or locked, in battery saver, and behind full-screen apps.
+
+## Build
+- Visual Studio: open "x64 Native Tools Command Prompt for VS" and run `build-msvc.bat`.
+- MinGW-w64, on Linux or MSYS2: `sh build.sh` (in MSYS2: `PREFIX= sh build.sh`).
+
+The included .exe was built with MinGW-w64. The Visual Studio script has not been run.
+
+## What was tested
+Under Wine on Linux: drawing and transparency, 100% and 150% scaling, GIF playback, background picture, live settings,
+hover labels, switching and minimising windows, hiding for a full-screen window, opening and closing FloatMenu, the
+sign-in switch, the CPU and RAM check, bars on three simulated monitors, and restoring the taskbar after quit, a killed process and Ctrl+Alt+Shift+B.
+
+Only Windows 11 can confirm:
+- the real Windows taskbar stays hidden, and its space is freed and given back
+- CPU and RAM use
+- plugging monitors in and out, and monitors with different scaling
+- Store app icons, virtual desktops, flashing windows, battery, lock and screen-off pauses
+- the tray, quick settings and calendar buttons, the picture chooser, and dark right-click menus
+- how it behaves at sign-in and after Explorer restarts
+
+## Known limits
+- Tray icons are not on the bar. The small arrow shows the Windows taskbar so you can reach them.
+- See-through, but no blur behind the bar.
+- Windows running as administrator can be shown, but may not minimise from the bar.
+- One icon per window; no grouping, thumbnails or drag to reorder.
