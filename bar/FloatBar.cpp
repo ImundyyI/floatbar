@@ -615,6 +615,7 @@ struct Item {
     Com<ID2D1Bitmap> icon;
     bool minimised = false, flashing = false;
     float hover = 0, active = 0; // 0..1, animated
+    float shift = 0; // how far it is drawn from its place, while dragging and while sliding back
     D2D1_RECT_F r = {};
 };
 
@@ -631,7 +632,8 @@ static std::string settingsText;
 static wstring pictureStamp; // the two pictures as they were when last loaded
 static HWND mainWindow;   // the bar on the main monitor. It also looks after the timers and events all bars share.
 static HWND activeWindow; // the app being used
-static bool winBarHidden, peeking, displayOff, locked, batterySaver, titlesDirty;
+static std::vector<HWND> windowOrder; // the order of open windows, shared by all bars and changed by dragging
+static bool winBarHidden, peeking, displayOff, locked, batterySaver, titlesDirty, refreshWaiting;
 static HWINEVENTHOOK trayHook;
 static wstring clockText, dateText;
 static int batteryPercent = -1;
@@ -883,7 +885,11 @@ static Pin resolvePin(const wstring& text) {
 }
 static void loadPins() {
     pins.clear();
-    for (auto& t : cfg.pinned) pins.push_back(resolvePin(wide(t)));
+    for (auto& t : cfg.pinned) {
+        bool twice = false;
+        for (auto& p : pins) if (same(p.text, wide(t))) twice = true;
+        if (!twice) pins.push_back(resolvePin(wide(t)));
+    }
 }
 static bool pinMatches(const Pin& p, const wstring& exe) {
     if (exe.empty() || p.exe.empty() || isFrameHost(exe)) return false;
@@ -923,6 +929,12 @@ static bool addPin(const wstring& text) {
     list.push_back(utf8(text));
     setPins(list);
     return true;
+}
+static void setPinOrder(const std::vector<wstring>& order) {
+    auto list = cfg.pinned;
+    auto rank = [&](const std::string& t) { return std::find(order.begin(), order.end(), wide(t)) - order.begin(); };
+    std::stable_sort(list.begin(), list.end(), [&](auto& a, auto& b) { return rank(a) < rank(b); });
+    if (list != cfg.pinned) setPins(list);
 }
 static void removePin(const wstring& text) {
     auto list = cfg.pinned;
@@ -1057,6 +1069,9 @@ struct MonitorBar {
     D2D1_RECT_F panel = {};
     std::vector<std::shared_ptr<Item>> items;
     std::shared_ptr<Item> hovered, pressed;
+    std::shared_ptr<Item> dragged; // set only once the mouse has moved far enough to count as a drag
+    int pressX = 0;
+    float grab = 0; // from the left edge of the dragged app to the mouse
     bool menuOpen = false, fullscreen = false, appbar = false, tipVisible = false, animating = false, gifRunning = false;
     ULONGLONG lastAnim = 0;
     wstring fontName;
@@ -1136,7 +1151,9 @@ struct MonitorBar {
                 v.push_back({i.get(), std::to_wstring(i->minimised + 2 * i->flashing) + L"|" + std::to_wstring((UINT_PTR)i->icon.p) + (cfg.titles ? i->title : L"")});
             return v;
         };
+        auto pinned = [&] { wstring v; for (auto& i : items) if (i->kind == kTask) v += i->pin + L"|"; return v; };
         auto before = look();
+        wstring pinnedBefore = pinned();
         std::vector<HWND> open;
         EnumWindows(collect, (LPARAM)&open);
         if (cfg.ownWindowsOnly && bars.size() > 1)
@@ -1157,6 +1174,10 @@ struct MonitorBar {
             loadIcon(*i);
             running.push_back(i);
         }
+        for (auto& i : running)
+            if (std::find(windowOrder.begin(), windowOrder.end(), i->hwnd) == windowOrder.end()) windowOrder.push_back(i->hwnd);
+        auto rank = [](HWND h) { return std::find(windowOrder.begin(), windowOrder.end(), h) - windowOrder.begin(); };
+        std::stable_sort(running.begin(), running.end(), [&](auto& a, auto& b) { return rank(a->hwnd) < rank(b->hwnd); });
         for (auto& i : running) {
             i->minimised = IsIconic(i->hwnd);
             i->pin.clear();
@@ -1206,12 +1227,14 @@ struct MonitorBar {
         items.swap(next);
         if (hovered && std::find(items.begin(), items.end(), hovered) == items.end()) hovered = nullptr;
         auto after = look();
+        if (pinned() != pinnedBefore) return 2;
         if (after == before) return 0;
         bool sameRow = after.size() == before.size();
         for (size_t k = 0; sameRow && k < after.size(); k++) sameRow = after[k].first == before[k].first;
         return sameRow ? 1 : 2;
     }
     void rebuildFixedItems() {
+        if (dragged) endDrag(false);
         std::vector<std::shared_ptr<Item>> keep;
         for (auto& i : items) if (i->kind == kTask) keep.push_back(i);
         items.clear();
@@ -1278,16 +1301,22 @@ struct MonitorBar {
         int full = r.right - r.left;
 
         float gap = 4 * S, pad = 7 * S, margin = cfg.margin * S, left = 0, tasks = 0, right = 0;
-        int nTasks = 0;
+        int nTasks = 0, nPinned = 0;
+        float own = 0; // width of the apps that are not pinned
         for (auto& i : items) {
             float w = itemWidth(*i);
             if (i->kind == kStart) left += w;
-            else if (i->kind == kTask) { tasks += w + gap; nTasks++; }
+            else if (i->kind == kTask) {
+                tasks += w + gap;
+                nTasks++;
+                if (i->pin.empty()) own += w + gap; else nPinned++;
+            }
             else right += w;
         }
-        float room = full - 2 * margin - 2 * pad - left - right - 3 * gap;
+        divider = nPinned && nPinned < nTasks ? 9 * S : 0;
+        float room = full - 2 * margin - 2 * pad - left - right - 3 * gap - divider;
         float squeeze = tasks > room && nTasks ? std::max(0.f, room) / tasks : 1;
-        float inner = left + right + 3 * gap + tasks * squeeze;
+        float inner = left + right + 3 * gap + tasks * squeeze + divider;
         int w = cfg.fit ? std::min(full, (int)std::ceil(inner + 2 * pad + 2 * margin)) : full;
         if (cfg.fit) bar.x += (full - w) / 2;
         bar.resize(w, strip);
@@ -1302,13 +1331,98 @@ struct MonitorBar {
                 rx -= iw;
             }
         for (auto& i : items) if (i->kind == kStart) { i->r = {x, top, x + left, bottom}; x += left + 2 * gap; }
-        if (cfg.centerTasks && !cfg.fit)
-            x = std::max(x, std::min(w / 2.f - tasks * squeeze / 2, rx - gap - tasks * squeeze));
-        for (auto& i : items) if (i->kind == kTask) {
-            float iw = itemWidth(*i) * squeeze;
-            i->r = {x, top, x + iw, bottom};
-            x += iw + gap * squeeze;
+        tasksLeft = x;
+        tasksRight = rx - gap;
+        ownWidth = own * squeeze;
+        taskSqueeze = squeeze;
+        placeTasks();
+    }
+    float divider = 0, tasksLeft = 0, tasksRight = 0, ownWidth = 0, taskSqueeze = 1;
+    // Pinned apps sit beside the start button, then the other running apps, either straight after or centred.
+    void placeTasks() {
+        float x = tasksLeft, gap = 4 * S * taskSqueeze;
+        for (int own = 0; own < 2; own++) {
+            if (own) {
+                x += divider;
+                if (cfg.centerTasks && !cfg.fit) x = std::max(x, std::min(bar.w / 2.f - ownWidth / 2, tasksRight - ownWidth));
+            }
+            for (auto& i : items) if (i->kind == kTask && i->pin.empty() == (own == 1)) {
+                float iw = itemWidth(*i) * taskSqueeze;
+                i->r = {x, panel.top + 5 * S, x + iw, panel.bottom - 5 * S};
+                x += iw + gap;
+            }
         }
+    }
+
+    // ---- dragging. Pinned apps move among pinned apps, and the others among themselves.
+    // The windows of one pinned app stay together, so they move as one.
+    static bool together(const Item& a, const Item& b) { return &a == &b || (!a.pin.empty() && a.pin == b.pin); }
+    D2D1_RECT_F blockOf(const Item& of) {
+        D2D1_RECT_F r = of.r;
+        for (auto& i : items) if (i->kind == kTask && together(*i, of)) { r.left = std::min(r.left, i->r.left); r.right = std::max(r.right, i->r.right); }
+        return r;
+    }
+    void dragTo(int mouseX) {
+        if (!dragged) {
+            if (!pressed || pressed->kind != kTask || std::abs(mouseX - pressX) < 6 * S) return;
+            dragged = pressed;
+            grab = pressX - blockOf(*dragged).left;
+            hideTip();
+        }
+        auto inGroup = [&](const Item& i) { return i.kind == kTask && i.pin.empty() == dragged->pin.empty(); };
+        float from = 1e9f, to = 0;
+        for (auto& i : items) if (inGroup(*i)) { from = std::min(from, i->r.left); to = std::max(to, i->r.right); }
+        auto block = blockOf(*dragged);
+        float width = block.right - block.left, left = std::max(from, std::min(mouseX - grab, to - width));
+        for (size_t guard = 0; guard < items.size(); guard++) { // step past each neighbour whose middle has been crossed
+            block = blockOf(*dragged);
+            std::shared_ptr<Item> before, after;
+            for (auto& i : items) if (inGroup(*i) && !together(*i, *dragged)) {
+                if (i->r.right <= block.left) before = i;
+                else if (!after) after = i;
+            }
+            auto middle = [&](const Item& i) { auto r = blockOf(i); return (r.left + r.right) / 2; };
+            if (before && left < middle(*before)) swapWith(*before, true);
+            else if (after && left + width > middle(*after)) swapWith(*after, false);
+            else break;
+        }
+        block = blockOf(*dragged);
+        for (auto& i : items) if (i->kind == kTask && together(*i, *dragged)) i->shift = left - block.left;
+        repaint();
+    }
+    void swapWith(const Item& other, bool toFront) { // puts the dragged block just before or just after another one
+        std::vector<std::shared_ptr<Item>> moving, rest;
+        for (auto& i : items) (i->kind == kTask && together(*i, *dragged) ? moving : rest).push_back(i);
+        std::vector<std::pair<std::shared_ptr<Item>, float>> was;
+        for (auto& i : rest) if (i->kind == kTask) was.push_back({i, i->r.left + i->shift});
+        size_t at = 0;
+        for (size_t k = 0; k < rest.size(); k++)
+            if (rest[k]->kind == kTask && together(*rest[k], other)) { if (toFront) { at = k; break; } at = k + 1; }
+        rest.insert(rest.begin() + at, moving.begin(), moving.end());
+        items.swap(rest);
+        placeTasks();
+        for (auto& w : was) w.first->shift = w.second - w.first->r.left; // the others slide over
+        startAnimating();
+    }
+    void endDrag(bool keep) {
+        auto was = dragged;
+        dragged = nullptr;
+        pressed = nullptr;
+        if (GetCapture() == bar.hwnd) ReleaseCapture();
+        if (!was) return;
+        if (keep && !was->pin.empty()) {
+            std::vector<wstring> order;
+            for (auto& i : items) if (i->kind == kTask && !i->pin.empty()) order.push_back(i->pin);
+            setPinOrder(order);
+        } else if (keep) { // put this bar's windows back into the places they held in the shared order
+            std::vector<HWND> mine;
+            for (auto& i : items) if (i->kind == kTask && i->pin.empty()) mine.push_back(i->hwnd);
+            size_t next = 0;
+            for (auto& h : windowOrder) if (std::find(mine.begin(), mine.end(), h) != mine.end()) h = mine[next++];
+        }
+        refreshWaiting = false;
+        refreshSoon(1);
+        startAnimating();
     }
     void loadPictures() {
         startFrame = 0;
@@ -1412,10 +1526,10 @@ struct MonitorBar {
         gRT->SetTransform(old);
     }
     void drawItem(const Item& i) {
-        auto r = i.r;
+        auto r = placeOf(i);
         float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
         float lit = i.kind == kStart ? std::max(i.hover, menuOpen ? 1.f : 0.f)
-                  : i.kind == kTray ? std::max(i.hover, peeking ? 1.f : 0.f) : std::max(i.hover, i.active * 0.75f);
+                  : i.kind == kTray ? std::max(i.hover, peeking ? 1.f : 0.f) : std::max(i.hover, dragged && i.kind == kTask && together(i, *dragged) ? 1.f : i.active * 0.75f);
         if (lit > 0.01f) gRT->FillRoundedRectangle(rounded(r, std::max(0.f, cfg.radius - 5) * S), brush(cfg.surface, 0.95f * lit));
         auto ink = brush(cfg.text), soft = brush(cfg.muted);
         switch (i.kind) {
@@ -1474,6 +1588,7 @@ struct MonitorBar {
             break;
         }
     }
+    static D2D1_RECT_F placeOf(const Item& i) { return {i.r.left + i.shift, i.r.top, i.r.right + i.shift, i.r.bottom}; }
     RECT outer(const D2D1_RECT_F& r) {
         return {(LONG)std::floor(r.left - 2 * S), (LONG)std::floor(r.top - 6 * S), (LONG)std::ceil(r.right + 2 * S), (LONG)std::ceil(r.bottom + 6 * S)};
     }
@@ -1496,10 +1611,18 @@ struct MonitorBar {
                 auto d = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
                 gRT->DrawBitmap(panelPicture, d, 1, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, d);
             } else drawPanel();
-            for (auto& i : items) {
-                RECT o = outer(i->r), x;
-                if (IntersectRect(&x, &o, &r)) drawItem(*i);
+            if (divider > 0) {
+                float end = 0;
+                for (auto& i : items) if (i->kind == kTask && !i->pin.empty()) end = std::max(end, i->r.right);
+                float x = end + (4 * S * taskSqueeze + divider) / 2, cy = (panel.top + panel.bottom) / 2;
+                gRT->DrawLine({x, cy - 9 * S}, {x, cy + 9 * S}, brush(cfg.border), S);
             }
+            for (int top = 0; top < 2; top++) // what is being dragged goes over the rest
+                for (auto& i : items) {
+                    if ((dragged && i->kind == kTask && together(*i, *dragged)) != (top == 1)) continue;
+                    RECT o = outer(placeOf(*i)), x;
+                    if (IntersectRect(&x, &o, &r)) drawItem(*i);
+                }
         });
 #ifdef FLOATBAR_DUMP // test builds only: the bar's pixels, with transparency, for checking without a compositor
         GdiFlush();
@@ -1540,7 +1663,7 @@ struct MonitorBar {
         copyCell(r, kept[startFrame], true);
         startCells = std::move(kept);
     }
-    void repaintItem(const Item& i) { RECT r = outer(i.r); repaint(&r); }
+    void repaintItem(const Item& i) { RECT r = outer(placeOf(i)); repaint(&r); }
     void relayout() {
         placeBar();
         loadBackground();
@@ -1569,6 +1692,13 @@ struct MonitorBar {
             bool b = move(i->active, i->kind == kTask && i->hwnd && i->hwnd == activeWindow ? 1.f : 0.f);
             if (a || b) repaintItem(*i);
         }
+        bool slid = false;
+        for (auto& i : items) if (i->shift != 0 && !(dragged && together(*i, *dragged))) {
+            i->shift -= i->shift * std::min(1.f, step * 2.2f);
+            if (std::abs(i->shift) < 0.5f) i->shift = 0; else more = true;
+            slid = true;
+        }
+        if (slid) repaint();
         if (!more) { KillTimer(bar.hwnd, tAnim); animating = false; }
     }
     // The GIF timer only exists while the GIF is on screen and allowed to move.
@@ -1759,6 +1889,8 @@ struct MonitorBar {
 static void replaceAll() { for (auto& b : bars) { b->slotStale = true; b->relayout(); } } // after the Windows taskbar came or went
 static void relayoutAll() { for (auto& b : bars) b->relayout(); }
 static void refreshAll() {
+    for (auto& b : bars) if (b->dragged) { refreshWaiting = true; return; } // not under the user's hand; done on release
+    windowOrder.erase(std::remove_if(windowOrder.begin(), windowOrder.end(), [](HWND h) { return !IsWindow(h); }), windowOrder.end());
     for (auto& b : bars) {
         int change = b->refreshTasks();
         if (change == 2) b->relayout();
@@ -1944,7 +2076,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case tFullscreen: KillTimer(h, tFullscreen); checkFullscreenAll(); break;
         case tPins: { // pins changed from a right-click menu
             KillTimer(h, tPins);
-            if (!changeSetting("bar", "pinned", wide(joinPins(cfg.pinned)))) cfg = makeConfig(parseIni(settingsText));
+            std::string value = joinPins(cfg.pinned), now;
+            if (!changeSetting("bar", "pinned", wide(value))) cfg = makeConfig(parseIni(settingsText));
+            // When this line is the only difference, there is nothing to reload.
+            else if (readFile(settingsFile(), now) && now == setIniValue(settingsText, "bar", "pinned", value)) settingsText = now;
             loadPins();
             refreshAll();
             break;
@@ -1958,15 +2093,29 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, h, 0};
         TrackMouseEvent(&t);
-        b->setHovered(b->itemAt(GET_X_LPARAM(l)));
+        if (b->pressed && (w & MK_LBUTTON)) b->dragTo(GET_X_LPARAM(l));
+        if (!b->dragged) b->setHovered(b->itemAt(GET_X_LPARAM(l)));
         return 0;
     }
-    case WM_MOUSELEAVE: b->setHovered(nullptr); return 0;
-    case WM_LBUTTONDOWN: b->hideTip(); b->pressed = b->itemAt(GET_X_LPARAM(l)); return 0;
+    case WM_MOUSELEAVE: if (!b->dragged) b->setHovered(nullptr); return 0;
+    case WM_LBUTTONDOWN:
+        b->hideTip();
+        b->pressed = b->itemAt(GET_X_LPARAM(l));
+        b->pressX = GET_X_LPARAM(l);
+        SetCapture(h); // so that a drag goes on when the mouse strays off the bar
+        return 0;
+    case WM_CAPTURECHANGED: // something else took the mouse: put everything back
+        if (b->dragged) b->endDrag(false);
+        b->pressed = nullptr;
+        return 0;
     case WM_LBUTTONUP: {
+        if (b->dragged) { b->endDrag(true); return 0; }
         auto i = b->itemAt(GET_X_LPARAM(l)), p = b->pressed;
         b->pressed = nullptr;
-        if (i && i == p) b->click(*i);
+        ReleaseCapture();
+        RECT area;
+        GetClientRect(h, &area);
+        if (i && i == p && PtInRect(&area, {GET_X_LPARAM(l), GET_Y_LPARAM(l)})) b->click(*i);
         return 0;
     }
     case WM_MBUTTONUP: {

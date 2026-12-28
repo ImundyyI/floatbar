@@ -1,6 +1,6 @@
 # FloatBar
 
-A floating, KDE Plasma-style taskbar for Windows 11. Version 0.5, not yet tested by its author on Windows 11 (see "What was tested").
+A floating, KDE Plasma-style taskbar for Windows 11. Version 0.6, not yet tested by its author on Windows 11 (see "What was tested").
 
 ## Try it
 1. Unzip to a folder you will keep, such as `C:\Tools\FloatBar`.
@@ -20,8 +20,10 @@ Everything is in one file, `settings.ini`: right-click the bar, then **Edit sett
   With a Nerd Font installed, `glyph = F303` in `[start]` shows a symbol instead (Arch in this case).
 - **Background**: right-click, then "Choose background picture". `image_dim` controls how readable the text stays.
 - **Pinned apps**: right-click an app on the bar, or in the start menu, and choose "Pin to taskbar" or "Unpin from taskbar".
-  To change the order, edit the `pinned` line in the settings file.
-- **Dock look**: `width = fit`. **Top panel**: `position = top`. **Centred apps**: `align = center`.
+  They sit beside the start button, and other running apps come after the thin line.
+- **Reorder**: drag apps along the bar. Pinned apps move among pinned apps, and the others among themselves. The pinned
+  order is saved and is the same on every monitor. The order of other apps lasts until FloatBar closes.
+- **Dock look**: `width = fit`. **Top panel**: `position = top`. **Centred running apps**: `align = center`.
 - **Monitors**: there is a bar on every monitor, and bars come and go as monitors do. `monitors = main` keeps just one.
   `show_windows = monitor` makes each bar list only the windows on its own monitor.
 - Two samples are in `examples`.
@@ -65,7 +67,7 @@ The included .exe was built with MinGW-w64. The Visual Studio script has not bee
 
 ## What was tested
 Under Wine on Linux: drawing and transparency, 100% and 150% scaling, GIF playback, background picture, live settings,
-pinning and unpinning from the bar and from FloatMenu, hover labels, switching and minimising windows, hiding for a full-screen window, opening and closing FloatMenu, the
+pinning and unpinning from the bar and from FloatMenu, dragging to reorder, hover labels, switching and minimising windows, hiding for a full-screen window, opening and closing FloatMenu, the
 sign-in switch, the CPU and RAM check, bars on three simulated monitors, and restoring the taskbar after quit, a killed process and Ctrl+Alt+Shift+B.
 
 Only Windows 11 can confirm:
@@ -81,4 +83,4 @@ Only Windows 11 can confirm:
 - Tray icons are not on the bar. The small arrow shows the Windows taskbar so you can reach them.
 - See-through, but no blur behind the bar.
 - Windows running as administrator can be shown, but may not minimise from the bar.
-- One icon per window; no grouping, thumbnails, or dragging to reorder.
+- One icon per window; no grouping or thumbnails.

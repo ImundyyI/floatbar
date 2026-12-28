@@ -33,7 +33,7 @@ monitors = all
 show_windows = all
 ; fill = full width, fit = a dock only as wide as it needs to be
 width = fill
-; Where the running apps sit: left or center
+; Where running apps that are not pinned sit: left or center. Pinned apps stay beside the start button.
 align = left
 height = 48
 ; Gap around the floating bar. 0 = attached to the edge
@@ -55,7 +55,8 @@ image_dim = 35
 clock = HH:mm
 ; Leave empty for no date
 date = ddd d MMM
-; Apps that stay on the bar, in this order, separated by commas. Right-click an app to pin or unpin it.
+; Apps that stay on the bar, in this order, separated by commas. Right-click an app to pin or unpin it,
+; and drag to reorder.
 ; You can also type program names or full paths here.
 pinned = explorer.exe
 ; Shows the Windows taskbar for a moment, to reach tray icons
